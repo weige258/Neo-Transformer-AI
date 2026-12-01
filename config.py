@@ -51,7 +51,8 @@ CONFIG: Dict[str, Any] = {
     "use_amp": True,
     "checkpoint_interval": 1000,
     "log_interval": 10,
-    "record_interval": 1000,
+    "record_interval": 1000,       # 累计满该条数写一次 record.txt
+    "record_interval_seconds": 600, # 距上次写盘满该秒数也写一次（二者取先到）
 
     # ── 生成 ──
     "gen_len_max": 512,
