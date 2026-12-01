@@ -56,7 +56,8 @@ CONFIG: Dict[str, Any] = {
 
     # ── 生成 ──
     "gen_len_max": 512,
-    "gen_len_min": 32,
+    "gen_len_min": 4,              # 回答态最少生成的 token 数（防止 THINK_END 后立刻 END 导致空回答）
+    "gen_think_budget_ratio": 0.75, # 思考预算占 gen_len_max 的比例，超出即收束到 THINK_END
     "temperature": 0.8,
     "top_k": 50,
     "top_p": 0.95,

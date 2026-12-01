@@ -476,15 +476,39 @@ def generation(
     output_chars: List[str] = []
     next_logits = logits[-1] if logits.dim() == 2 else logits[0, -1]
 
+    # 格式状态机：思考态禁止 END（必须收束到 THINK_END），回答态禁止回到思考态，
+    # 且回答不足 gen_len_min 前禁止 END —— 从语法上保证「思维链之后一定有回答」
+    think_budget_ratio = float(CONFIG.get("gen_think_budget_ratio", 0.75))
+    think_budget = max_new if think_budget_ratio <= 0 else max(1, int(max_new * think_budget_ratio))
+    answer_min = max(0, int(CONFIG.get("gen_len_min", 32)))
+
     print(f"\n---Generated reply:{RESET}", flush=True)
     thinking_started = bool(thinking_available)
+    think_steps = 0
+    answer_steps = 0
     for _ in range(max_new):
         next_logits = next_logits.clone()
         next_logits[banned_ids] = float("-inf")
 
-        next_id = _sample_next_token(
-            next_logits, generated_ids, temperature, top_k, top_p, repetition_penalty
-        )
+        if thinking_started:
+            next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
+            if think_steps >= think_budget:
+                next_id = TextTokenizer.THINK_END_TOKEN
+            else:
+                next_id = _sample_next_token(
+                    next_logits, generated_ids, temperature, top_k, top_p, repetition_penalty
+                )
+                if _is_degenerate_repeat(generated_ids + [next_id]):
+                    next_id = TextTokenizer.THINK_END_TOKEN
+        else:
+            next_logits[TextTokenizer.THINK_START_TOKEN] = float("-inf")
+            next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
+            if answer_steps < answer_min:
+                next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
+            next_id = _sample_next_token(
+                next_logits, generated_ids, temperature, top_k, top_p, repetition_penalty
+            )
+
         if next_id == TextTokenizer.END_GENERATION_TOKEN:
             break
 
@@ -501,10 +525,15 @@ def generation(
             char = TextTokenizer.decode(torch.tensor([next_id]))
             if char:
                 output_chars.append(char)
-                color = BLUE if thinking_started else GREEN
-                print(f"{color}{char}{RESET}", end="", flush=True)
+                if thinking_started:
+                    think_steps += 1
+                    print(f"{BLUE}{char}{RESET}", end="", flush=True)
+                else:
+                    answer_steps += 1
+                    print(f"{GREEN}{char}{RESET}", end="", flush=True)
 
-        if _is_degenerate_repeat(generated_ids):
+        # 重复循环检测只在回答态终止生成；思考态已改为收束到 THINK_END
+        if not thinking_started and _is_degenerate_repeat(generated_ids):
             print(f"{RESET}\n[early-stop] 检测到重复循环，提前结束生成", flush=True)
             break
 
