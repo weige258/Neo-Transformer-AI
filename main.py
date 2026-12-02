@@ -35,6 +35,9 @@ scaler = torch.amp.GradScaler(enabled=use_amp and amp_dtype == torch.float16)
 
 loss_func = torch.nn.CrossEntropyLoss()
 
+# 真实显存不足异常类型（旧版 torch 无 OutOfMemoryError 时退回 RuntimeError）
+_CUDA_OOM: type = getattr(torch.cuda, "OutOfMemoryError", RuntimeError)
+
 # ── 无标记强化学习（熵最小化，RENT 式）──
 ENTROPY_RL_ENABLED = bool(CONFIG.get("entropy_rl_enabled", False))
 ENTROPY_RL_COEF = float(CONFIG.get("entropy_rl_coef", 0.05))
@@ -129,7 +132,6 @@ def save_checkpoint(force: bool = False) -> None:
         tmp_path = CHECKPOINT_PATH + ".tmp"
         torch.save({
             "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
             "optimizer_step_count": optimizer_step_count,
         }, tmp_path)
         os.replace(tmp_path, CHECKPOINT_PATH)
@@ -139,7 +141,13 @@ def save_checkpoint(force: bool = False) -> None:
 
 
 def load_checkpoint() -> None:
-    """加载已有权重；与新架构不兼容时忽略并从头训练"""
+    """只加载权重；训练与生成参数一律以 config.py 为准，不从权重文件恢复
+
+    权重文件里只承载模型权重与步数计数。旧版本曾把 optimizer.state_dict()
+    一并写入，其中的 param_groups 携带 lr / betas / eps / weight_decay，
+    加载时会把 config.py 的配置静默覆盖，导致「改了配置却毫无效果」。
+    因此这里显式不恢复优化器状态：学习率等超参的唯一来源是 CONFIG。
+    """
     global optimizer_step_count
     if not os.path.exists(CHECKPOINT_PATH):
         return
@@ -147,11 +155,14 @@ def load_checkpoint() -> None:
         checkpoint = torch.load(CHECKPOINT_PATH, map_location=device, weights_only=True)
         state = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint else checkpoint
         model.load_state_dict(state)
-        if isinstance(checkpoint, dict) and checkpoint.get("optimizer"):
-            optimizer.load_state_dict(checkpoint["optimizer"])
         if isinstance(checkpoint, dict):
             optimizer_step_count = int(checkpoint.get("optimizer_step_count", 0))
-        print(f"Loaded checkpoint from {CHECKPOINT_PATH} (step {optimizer_step_count})", flush=True)
+        lr = float(CONFIG.get("base_learning_rate", 3e-4))
+        print(
+            f"Loaded weights from {CHECKPOINT_PATH} (step {optimizer_step_count}) | "
+            f"超参以 config.py 为准: lr={lr}",
+            flush=True,
+        )
     except Exception as e:
         print(f"Warning: cannot load {CHECKPOINT_PATH}: {e}", flush=True)
         print("Training from scratch; checkpoint will be overwritten on next save.", flush=True)
@@ -207,27 +218,51 @@ def _qa_segments(ask: str, think: Optional[str], answer: str, history_context: O
     return segments
 
 
-def _auto_train_window() -> int:
-    """按空闲显存自动推导单块训练窗口（token 数），无固定长度上限
+_TRAIN_WINDOW_CACHE: Optional[int] = None
 
-    full attention 的注意力矩阵显存随窗口长度平方增长：
-        heads × L² × 2B（前向） + 约 3 倍用于反向保存 ≈ heads × 8B × L²
-    由空闲显存反推出可安全承载的 L，长文本靠分块覆盖而非截断丢弃。
+
+def _auto_train_window() -> int:
+    """按可用显存自动推导单块处理窗口（token 数），无固定长度上限
+
+    显存由两部分共同决定，必须一起算，只看其中一项都会严重高估窗口：
+      1) 注意力平方项：heads × L² × 8B（前向 + 反向保存）；
+      2) 词表线性项：logits、其梯度、以及熵正则的 log_softmax 中间量，
+         全部是 O(L × dict_size)，3550 token 时这一项才是大头。
+    窗口只与「进程可支配的显存」有关，因此在进程内只推导一次并缓存：
+    若每次调用都按 mem_get_info() 的瞬时空闲量重算，缓存分配器保留的显存
+    会让窗口在训练中途静默塌缩（例如 3360 → 256），长文本被切成大量冷启动
+    碎块，训练 loss 下降但生成长文本仍是噪声。
     """
+    global _TRAIN_WINDOW_CACHE
     fixed = int(CONFIG.get("train_window", 0))
     if fixed > 0:
         return fixed
+    if _TRAIN_WINDOW_CACHE is not None:
+        return _TRAIN_WINDOW_CACHE
     if not torch.cuda.is_available():
-        return 1024
+        _TRAIN_WINDOW_CACHE = 1024
+        return _TRAIN_WINDOW_CACHE
     try:
         free_bytes, _ = torch.cuda.mem_get_info()
     except Exception:
-        return 1024
+        _TRAIN_WINDOW_CACHE = 1024
+        return _TRAIN_WINDOW_CACHE
+    # free + reserved 才是进程可支配的稳定总量，不受分配器缓存波动影响
+    available = free_bytes + torch.cuda.memory_reserved()
     heads = int(CONFIG["num_heads"])
-    ratio = float(CONFIG.get("train_mem_ratio", 0.15))
+    ratio = float(CONFIG.get("train_mem_ratio", 0.75))
+    vocab = int(CONFIG.get("dict_size", 60000))
+    # 词表线性项：logits 与其梯度各 2B（bf16），熵正则的 log_softmax 中间量约 12B
+    per_token = vocab * (4 + (12 if ENTROPY_RL_ENABLED else 0))
+    # 参数 + Adam 状态 + 交叉熵临时量的固定开销
+    fixed_bytes = 0.7 * 1024 ** 3
+    budget = max(available * ratio - fixed_bytes, 1.0)
+    # 解 per_sq * L² + per_token * L = budget
     per_sq = max(heads * 8, 1)
-    window = int((free_bytes * ratio / per_sq) ** 0.5)
-    return max(256, window)
+    disc = float(per_token) ** 2 + 4 * per_sq * budget
+    window = int((-per_token + disc ** 0.5) / (2 * per_sq))
+    _TRAIN_WINDOW_CACHE = max(256, window)
+    return _TRAIN_WINDOW_CACHE
 
 
 def _chunk_sequence(
@@ -235,41 +270,119 @@ def _chunk_sequence(
     mask: torch.Tensor,
     window: int,
     overlap: int,
-) -> List[Tuple[torch.Tensor, torch.Tensor]]:
-    """把超长序列切成连续重叠块，覆盖全部 token（不丢弃任何内容）"""
+) -> List[Tuple[torch.Tensor, torch.Tensor, int]]:
+    """把超长序列切成连续重叠块，覆盖全部 token（不丢弃任何内容）
+
+    每块同时返回该块在原始序列中的起始位置，供训练时传入 pos_offset，
+    保证 RoPE 位置与推理期绝对位置一致（否则各块都从 0 起算，同一位置会
+    被不同内容反复覆盖，模型学成叠加态，生成即乱码）。
+    """
     n = tokens.numel()
     if n <= window:
-        return [(tokens, mask)]
+        return [(tokens, mask, 0)]
     step = max(1, window - overlap)
-    chunks: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    chunks: List[Tuple[torch.Tensor, torch.Tensor, int]] = []
     start = 0
     while start < n:
         end = min(start + window, n)
-        chunks.append((tokens[start:end], mask[start:end]))
+        chunks.append((tokens[start:end], mask[start:end], start))
         if end >= n:
             break
         start += step
     return chunks
 
 
-def _train_step(train_tensor: torch.Tensor, mask: torch.Tensor) -> Optional[float]:
-    """在单个窗口上完成一次前向 / 反向 / 参数更新"""
+def _detach_cache(cache):
+    """把跨块传递的 KV 缓存从计算图中摘下
+
+    长文本切成多块训练时，把前一块的 KV 传给后一块可以让后一块「看见」
+    前文（这正是推理期 KV 缓存的行为），训练与推理才对得上。但若让梯度
+    沿缓存回传到前一块，激活会沿块数线性累积、显存直接翻倍，因此这里
+    截断 BPTT，只做前向携带。
+    """
+    if cache is None:
+        return None
+    detached = []
+    for pair in cache:
+        if pair is None:
+            detached.append(None)
+        else:
+            detached.append((pair[0].detach(), pair[1].detach()))
+    return detached
+
+
+def _masked_loss_slices(logits: torch.Tensor, tokens_gpu: torch.Tensor, target_mask: torch.Tensor):
+    """把参与 loss 的位置压成连续切片视图，避免布尔索引产生整块拷贝
+
+    对话样本的掩码几乎总是「前面一段 False、后面一整段 True」的连续区间，
+    此时直接切片是零拷贝的视图；旧写法 logits[:-1][mask] 会实体化一份
+    (N, dict_size) 张量（3550 token 时约 420MB）。只有掩码真的不连续时
+    才退回布尔索引。
+    """
+    total = int(target_mask.sum().item())
+    if total <= 0:
+        return None, None
+    if total == target_mask.numel():
+        return logits[:-1], tokens_gpu[1:]
+    idx = target_mask.nonzero().flatten()
+    first = int(idx[0].item())
+    last = int(idx[-1].item())
+    if last - first + 1 == total:
+        return logits[first:last + 1], tokens_gpu[first + 1:last + 2]
+    return logits[:-1][target_mask], tokens_gpu[1:][target_mask]
+
+
+def _chunked_ce(pred: torch.Tensor, target: torch.Tensor, chunk: int = 1024) -> torch.Tensor:
+    """分段计算交叉熵，避免一次性为整段序列分配 fp32 词表概率
+
+    CrossEntropyLoss 内部要把 logits 升到 fp32 做 log_softmax，3550 token ×
+    60000 词表 = 约 850MB 临时张量。按 1024 行分段后临时张量降到约 250MB，
+    且数学上与整段一次计算完全等价（sum 后按有效 token 数取均值）。
+    """
+    total = pred.size(0)
+    if total <= chunk:
+        return loss_func(pred, target)
+    acc = torch.zeros((), device=pred.device, dtype=torch.float32)
+    for start in range(0, total, chunk):
+        acc = acc + F.cross_entropy(
+            pred[start:start + chunk], target[start:start + chunk], reduction="sum"
+        )
+    return acc / total
+
+
+def _train_step(
+    train_tensor: torch.Tensor,
+    mask: torch.Tensor,
+    pos_offset: int = 0,
+    past_key_values=None,
+    use_cache: bool = False,
+) -> Tuple[Optional[float], object]:
+    """在单个窗口上完成一次前向 / 反向 / 参数更新
+
+    past_key_values 非空时，本块会复用前一块的 KV（训练与推理一致）；
+    use_cache=True 时返回本块产出的 KV，供下一块继续携带。
+    """
     global training_rounds, optimizer_step_count
 
     if train_tensor.numel() < 2:
-        return None
+        return None, None
 
     target_mask = mask[1:].to(device)
     if not bool(target_mask.any()):
-        return None
+        return None, None
 
     model.train()
     tokens_gpu = train_tensor.to(device)
     with torch.autocast(device_type=autocast_device, dtype=amp_dtype, enabled=use_amp):
-        logits = model(tokens_gpu, use_cache=False)
-        pred = logits[:-1][target_mask]
-        target = tokens_gpu[1:][target_mask]
-        ce_loss = loss_func(pred, target)
+        out = model(tokens_gpu, past_key_values=past_key_values, use_cache=use_cache, pos_offset=pos_offset)
+        if use_cache:
+            logits, cache = out
+        else:
+            logits, cache = out, None
+        pred, target = _masked_loss_slices(logits, tokens_gpu, target_mask)
+        if pred is None:
+            return None, cache
+        ce_loss = _chunked_ce(pred, target)
 
     entropy_value = 0.0
     if ENTROPY_RL_ENABLED and pred.size(0) > 0:
@@ -282,7 +395,7 @@ def _train_step(train_tensor: torch.Tensor, mask: torch.Tensor) -> Optional[floa
     loss_value = float(ce_loss.item())
     if not math.isfinite(loss_value):
         optimizer.zero_grad(set_to_none=True)
-        return None
+        return None, cache
 
     scaled_loss = loss / GRAD_ACCUM
     if scaler.is_enabled():
@@ -314,7 +427,13 @@ def _train_step(train_tensor: torch.Tensor, mask: torch.Tensor) -> Optional[floa
             flush=True,
         )
 
-    return loss_value
+    return loss_value, cache
+
+
+def _shrink_train_window(value: int) -> None:
+    """把窗口缓存下调到指定值，供真实 OOM 后自适应收缩使用"""
+    global _TRAIN_WINDOW_CACHE
+    _TRAIN_WINDOW_CACHE = max(256, int(value))
 
 
 def train(ask: str = None, think: str = None, answer: str = None, history_context: str = None) -> Optional[float]:
@@ -358,15 +477,41 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
         return None
 
     # 自动压缩：超窗口的长序列切成连续重叠块，逐块训练覆盖全文
+    # 块间携带 KV（前向传递、梯度截断），让后块能看见前文，训练与推理一致
+    carry_kv = bool(CONFIG.get("train_carry_kv", True))
+    overlap_ratio = float(CONFIG.get("train_overlap_ratio", 0.125))
     window = _auto_train_window()
-    overlap = max(1, int(window * float(CONFIG.get("train_overlap_ratio", 0.125))))
-    chunks = _chunk_sequence(train_tensor, mask, window, overlap)
 
     losses: List[float] = []
-    for chunk_tokens, chunk_mask in chunks:
-        value = _train_step(chunk_tokens, chunk_mask)
-        if value is not None:
-            losses.append(value)
+    while True:
+        # 携带 KV 时块边界已有真实前文，重叠区不再需要；去掉重叠还能避免
+        # 同一批 token 在两个块里被重复计入 loss（旧行为会把重叠区训两遍）
+        overlap = 0 if carry_kv else max(1, int(window * overlap_ratio))
+        chunks = _chunk_sequence(train_tensor, mask, window, overlap)
+        losses.clear()
+        carried = None
+        last_index = len(chunks) - 1
+        try:
+            for index, (chunk_tokens, chunk_mask, chunk_start) in enumerate(chunks):
+                use_cache = carry_kv and index < last_index
+                value, cache = _train_step(
+                    chunk_tokens, chunk_mask, chunk_start, carried, use_cache
+                )
+                if value is not None:
+                    losses.append(value)
+                carried = _detach_cache(cache) if use_cache else None
+            break
+        except _CUDA_OOM:
+            # 只有在真实 OOM 时才收缩窗口（不是按瞬时空闲显存重算，
+            # 否则分配器缓存会让窗口在训练中一路塌缩成冷启动碎块）
+            optimizer.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            if window <= 256:
+                raise
+            window = max(256, window // 2)
+            _shrink_train_window(window)
+            print(f"[train] OOM，训练窗口收缩到 {window}", flush=True)
+
     if not losses:
         return None
     return sum(losses) / len(losses)
@@ -383,8 +528,14 @@ def _sample_next_token(
     """温度 + 重复惩罚 + top-k + top-p 采样"""
     logits = logits.float().clone()
 
-    if repetition_penalty != 1.0 and generated_ids:
-        ids = torch.unique(torch.tensor(generated_ids, device=logits.device, dtype=torch.long))
+    # 重复惩罚只作用于最近 window 个 token。若作用于全部历史，长生成中
+    # 「已出现过的字」集合会持续膨胀，常用字被逐个压制、生僻字相对抬升，
+    # 生成越长越偏离正常用字，最终整段乱码——这是长文本尾部退化的主因。
+    window = int(CONFIG.get("gen_repetition_window", 64))
+    recent = generated_ids[-window:] if window > 0 else generated_ids
+
+    if repetition_penalty != 1.0 and recent:
+        ids = torch.unique(torch.tensor(recent, device=logits.device, dtype=torch.long))
         values = logits[ids]
         logits[ids] = torch.where(values > 0, values / repetition_penalty, values * repetition_penalty)
 
@@ -413,15 +564,18 @@ def generation(
     max_generate_tokens: int | None = None,
     thinking_available: bool = True,
 ) -> str:
-    """自回归生成：prompt = [历史] 问题 START THINK_START，模型续写思考+回答+END"""
+    """自回归生成：prompt = [历史] 问题 START THINK_START，模型续写思考+回答+END
+
+    生成长度完全由模型自身决定（END / THINK_END / 重复检测），不做任何硬上限；
+    只有调用方显式传入 max_generate_tokens 时才按该值限制总长度。
+    超长上下文由分块 prefill + KV 驱逐自动压缩接管。
+    """
     if not text or not isinstance(text, str):
         return "无效输入"
 
     model.eval()
 
-    gen_max = int(CONFIG.get("gen_len_max", 512))
-    max_new = gen_max if max_generate_tokens is None else int(max_generate_tokens)
-    max_new = max(1, min(max_new, gen_max))
+    max_new = None if max_generate_tokens is None else max(1, int(max_generate_tokens))
 
     special = torch.tensor([TextTokenizer.START_GENERATION_TOKEN], dtype=torch.long)
     text = _compress_long_text(text) or text
@@ -476,23 +630,27 @@ def generation(
     output_chars: List[str] = []
     next_logits = logits[-1] if logits.dim() == 2 else logits[0, -1]
 
-    # 格式状态机：思考态禁止 END（必须收束到 THINK_END），回答态禁止回到思考态，
-    # 且回答不足 gen_len_min 前禁止 END —— 从语法上保证「思维链之后一定有回答」
+    # 格式状态机：思考态禁止 END（必须收束到 THINK_END），回答态禁止回到思考态
+    # 思考预算只在调用方显式限制了总长度时才存在，否则思考长度完全自由
     think_budget_ratio = float(CONFIG.get("gen_think_budget_ratio", 0.75))
-    think_budget = max_new if think_budget_ratio <= 0 else max(1, int(max_new * think_budget_ratio))
-    answer_min = max(0, int(CONFIG.get("gen_len_min", 32)))
+    if max_new is None or think_budget_ratio <= 0:
+        think_budget = None
+    else:
+        think_budget = max(1, int(max_new * think_budget_ratio))
 
     print(f"\n---Generated reply:{RESET}", flush=True)
     thinking_started = bool(thinking_available)
     think_steps = 0
     answer_steps = 0
-    for _ in range(max_new):
+    step = 0
+    while max_new is None or step < max_new:
+        step += 1
         next_logits = next_logits.clone()
         next_logits[banned_ids] = float("-inf")
 
         if thinking_started:
             next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
-            if think_steps >= think_budget:
+            if think_budget is not None and think_steps >= think_budget:
                 next_id = TextTokenizer.THINK_END_TOKEN
             else:
                 next_id = _sample_next_token(
@@ -503,8 +661,6 @@ def generation(
         else:
             next_logits[TextTokenizer.THINK_START_TOKEN] = float("-inf")
             next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
-            if answer_steps < answer_min:
-                next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
             next_id = _sample_next_token(
                 next_logits, generated_ids, temperature, top_k, top_p, repetition_penalty
             )

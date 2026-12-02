@@ -274,12 +274,17 @@ class MainModel(nn.Module):
         if length <= self.kv_budget:
             return cache
 
-        sink = min(self.kv_sink, length)
-        keep = self.kv_budget - sink
+        # 一次驱逐到目标水位（默认预算的 85%），而不是只砍到「刚好等于预算」：
+        # 后者会让缓存每生成 1 个 token 就重新 cat 整个缓存一次，长生成时
+        # 这部分开销随步数线性累积；留出 15% 余量后，两次驱逐之间可以稳定
+        # 再追加 15% 预算的新 token，cat 次数下降一个数量级。
+        target = max(1, int(self.kv_budget * float(CONFIG.get("kv_evict_target_ratio", 0.85))))
+        sink = min(self.kv_sink, target)
+        keep = target - sink
         if keep <= 0:
-            keep = max(1, self.kv_budget // 2)
-            sink = self.kv_budget - keep
-        self.evicted_tokens += length - self.kv_budget
+            keep = max(1, target // 2)
+            sink = target - keep
+        self.evicted_tokens += length - target
 
         compressed: list[tuple[torch.Tensor, torch.Tensor] | None] = []
         for pair in cache:

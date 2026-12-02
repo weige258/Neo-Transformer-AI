@@ -82,7 +82,6 @@ class WebCrawler:
         self.visited_urls = OrderedDict()
         self.failed_urls = OrderedDict()
         self._MAX_URL_SET_SIZE = 100000
-        self._MAX_CONTENT_SIZE = 5 * 1024 * 1024
         self._thread_local = threading.local()
 
         self.cache = deque(maxlen=max_cache_size)
@@ -257,9 +256,6 @@ class WebCrawler:
                 content = b''
                 for chunk in response.iter_content(chunk_size=65536):
                     content += chunk
-                    if len(content) > self._MAX_CONTENT_SIZE:
-                        print(f"[Crawler] ✗ {url} → 响应体过大(>5MB)", flush=True)
-                        return False
             finally:
                 response.close()
 
@@ -359,7 +355,7 @@ class WebCrawler:
                 lines.append(line)
 
         text = '\n'.join(lines)
-        return text[:3000]
+        return text
 
     def _queue_manager(self):
         while self.is_running and not self.stop_event.is_set():
