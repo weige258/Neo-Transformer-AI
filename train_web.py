@@ -8,9 +8,9 @@
 
 import torch
 import logging
+import os
 import time
 import signal
-import sys
 
 from crawler import WebCrawler
 
@@ -40,10 +40,66 @@ _optimizer_obj = None
 _shutdown_requested = False
 
 
+def _interruptible_sleep(seconds: float) -> None:
+    """可被 Ctrl+C 打断的睡眠：分片等待并检查退出标志
+
+    直接用 time.sleep(2) 会让退出多等最多 2 秒；这里以 0.1s 为粒度，
+    一旦收到退出请求立刻返回。
+    """
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if _shutdown_requested:
+            return
+        time.sleep(min(0.1, max(0.0, deadline - time.time())))
+
+
+def _hard_exit() -> None:
+    """保存模型与爬虫状态后强制退出进程
+
+    用 os._exit 而非 sys.exit：后者抛出 SystemExit 后仍要走解释器关闭流程，
+    若还有非 daemon 线程/atexit 回调在等网络请求，进程会「假死」。
+    """
+    try:
+        _save_checkpoint()
+    except Exception as e:
+        logging.error(f"退出前保存模型失败: {e}")
+    try:
+        if crawler is not None:
+            # timeout=0：只保存状态、不 join 工作线程（它们是 daemon，随进程一起结束）
+            crawler.stop(timeout=0.0)
+    except Exception as e:
+        logging.error(f"退出前停止爬虫失败: {e}")
+    logging.info("训练已停止，再见！")
+    for handler in logging.root.handlers:
+        try:
+            handler.flush()
+        except Exception:
+            pass
+    os._exit(0)
+
+
 def _signal_handler(sig, frame):
     global _shutdown_requested
-    _shutdown_requested = True
-    print("\n\n[Ctrl+C] 收到退出信号，正在保存模型和爬虫状态...", flush=True)
+    # 第一次 Ctrl+C：请求协作式停止（置标志 + 叫停爬虫），让主循环尽快收尾
+    if not _shutdown_requested:
+        _shutdown_requested = True
+        print("\n\n[Ctrl+C] 收到退出信号，正在保存模型和爬虫状态...", flush=True)
+        # 立刻叫停爬虫：get() 会马上返回 None，工作线程也不再打印日志
+        if crawler is not None:
+            try:
+                crawler.request_stop()
+            except Exception:
+                pass
+        # 让正在跑的 train()/generation() 在下一个安全点提前退出
+        try:
+            import main as _main
+            _main.request_abort()
+        except Exception:
+            pass
+        return
+    # 第二次 Ctrl+C：不再等待任何收尾，立即保存并硬退出
+    print("\n[Ctrl+C] 再次收到退出信号，立即保存并退出...", flush=True)
+    _hard_exit()
 
 
 signal.signal(signal.SIGINT, _signal_handler)
@@ -57,12 +113,22 @@ def _lazy_import():
 
 
 def _save_checkpoint():
-    if _model_obj is not None:
+    if _model_obj is None:
+        return
+    tmp_path = "model.pth.tmp"
+    try:
+        # 先写临时文件再原子替换：Ctrl+C 时若直接写 model.pth 到一半被打断，
+        # 会留下一个损坏的权重文件，下次启动直接加载失败。
+        torch.save(obj=_model_obj.state_dict(), f=tmp_path)
+        os.replace(tmp_path, "model.pth")
+        logging.info(f"模型已保存, 训练轮数: {local_training_rounds}")
+    except Exception as e:
+        logging.error(f"保存模型失败: {e}")
         try:
-            torch.save(obj=_model_obj.state_dict(), f="model.pth")
-            logging.info(f"模型已保存, 训练轮数: {local_training_rounds}")
-        except Exception as e:
-            logging.error(f"保存模型失败: {e}")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
 
 
 def _print_status():
@@ -89,15 +155,17 @@ def main() -> None:
     _create_crawler()
 
     while True:
+        # 任何一次循环回到顶部都先检查退出标志，收到请求则立刻保存并硬退出
         if _shutdown_requested:
-            _save_checkpoint()
-            if crawler is not None:
-                crawler.stop()
-            logging.info("训练已停止，再见！")
-            sys.exit(0)
+            _hard_exit()
 
         try:
             text = crawler.get(timeout=5)
+
+            # 信号处理器会把爬虫叫停，get() 随即返回 None；此处立即响应退出，
+            # 不再走「等待网页内容」分支多等一个轮询周期
+            if _shutdown_requested:
+                _hard_exit()
 
             if text is None:
                 _wait_counter += 1
@@ -109,7 +177,7 @@ def main() -> None:
                         f"成功率:{status['success_rate']:.1f}% | "
                         f"队列:{status['queue_size']} 缓存:{status['cache_size']}"
                     )
-                time.sleep(empty_poll_sleep)
+                _interruptible_sleep(empty_poll_sleep)
                 continue
 
             _wait_counter = 0
@@ -120,6 +188,9 @@ def main() -> None:
             if not text or len(text.strip()) < 20:
                 logging.info(f"跳过: 内容过短({len(text.strip()) if text else 0}字符)")
                 continue
+
+            if _shutdown_requested:
+                _hard_exit()
 
             logging.info(f"开始训练: {len(text)}字符内容")
 
@@ -163,14 +234,11 @@ def main() -> None:
                 _save_checkpoint()
 
             print("*" * 100, flush=True)
-            time.sleep(0.05)
+            _interruptible_sleep(0.05)
 
         except KeyboardInterrupt:
-            _save_checkpoint()
-            if crawler is not None:
-                crawler.stop()
-            logging.info("训练已停止，再见！")
-            sys.exit(0)
+            # 信号处理器已接管 SIGINT，这里只是兜底
+            _hard_exit()
 
         except MemoryError as e:
             logging.error(f"内存不足: {e}，清理后继续...")
@@ -178,12 +246,12 @@ def main() -> None:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            time.sleep(5)
+            _interruptible_sleep(5)
             continue
 
         except Exception as e:
             logging.error(f"Web训练循环异常: {e}")
-            time.sleep(2)
+            _interruptible_sleep(2)
             continue
 
 

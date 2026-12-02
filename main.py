@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import threading
 from typing import List, Optional, Tuple
 
 import torch
@@ -35,8 +36,29 @@ scaler = torch.amp.GradScaler(enabled=use_amp and amp_dtype == torch.float16)
 
 loss_func = torch.nn.CrossEntropyLoss()
 
-# 真实显存不足异常类型（旧版 torch 无 OutOfMemoryError 时退回 RuntimeError）
+# ── 真实显存不足异常类型（旧版 torch 无 OutOfMemoryError 时退回 RuntimeError）
 _CUDA_OOM: type = getattr(torch.cuda, "OutOfMemoryError", RuntimeError)
+
+# ── 协作式中断（供 Ctrl+C / 外部调用方请求停止）──
+# 单次 train() 可能包含多个分块、耗时数秒，若只在主循环顶部检查退出标志，
+# 用户按下 Ctrl+C 后要等整个样本训完才生效。这里提供一个可由信号处理器
+# 置位的标志，train() / generation() 在安全点检查它即可立即退出。
+_ABORT_EVENT = threading.Event()
+
+
+def request_abort() -> None:
+    """请求中断当前训练/生成（在下一个安全点生效）"""
+    _ABORT_EVENT.set()
+
+
+def clear_abort() -> None:
+    """清除中断请求，用于恢复训练"""
+    _ABORT_EVENT.clear()
+
+
+def abort_requested() -> bool:
+    """是否已请求中断"""
+    return _ABORT_EVENT.is_set()
 
 # ── 无标记强化学习（熵最小化，RENT 式）──
 ENTROPY_RL_ENABLED = bool(CONFIG.get("entropy_rl_enabled", False))
@@ -566,6 +588,11 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
         last_index = len(chunks) - 1
         try:
             for index, (chunk_tokens, chunk_mask, chunk_start) in enumerate(chunks):
+                # 协作式中断：每个块开始前检查一次，Ctrl+C 后最多再等一个块
+                # （而不是把整个长样本的 4 个块都训完才响应）
+                if abort_requested():
+                    optimizer.zero_grad(set_to_none=True)
+                    return None
                 use_cache = carry_kv and index < last_index
                 value, cache = _train_step(
                     chunk_tokens, chunk_mask, chunk_start, carried, use_cache
@@ -728,6 +755,9 @@ def generation(
     answer_steps = 0
     step = 0
     while max_new is None or step < max_new:
+        # 协作式中断：生成长文本时也能在 token 边界响应 Ctrl+C
+        if abort_requested():
+            break
         step += 1
         next_logits = next_logits.clone()
         next_logits[banned_ids] = float("-inf")

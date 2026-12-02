@@ -6,7 +6,6 @@ from urllib.parse import urljoin, urlparse
 import random
 import time
 from collections import deque, OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 import logging
 from datetime import datetime
 import os
@@ -90,7 +89,10 @@ class WebCrawler:
 
         self.is_running = False
         self.stop_event = threading.Event()
-        self.executor = ThreadPoolExecutor(max_workers=max_workers)
+        # 用显式 daemon 线程替代 ThreadPoolExecutor：后者的工作线程是非 daemon，
+        # 解释器退出时 atexit 会 join 它们，若线程还阻塞在网络请求里，Ctrl+C
+        # 之后进程会「假死」数秒甚至更久，并在此期间继续打印爬虫日志。
+        self._workers: list[threading.Thread] = []
 
         self._attempt_count = 0
         self._success_count = 0
@@ -126,9 +128,23 @@ class WebCrawler:
 
     def _start_threads(self):
         self.is_running = True
-        for i in range(self.max_workers):
-            self.executor.submit(self._crawler_worker)
-        threading.Thread(target=self._queue_manager, daemon=True).start()
+        for index in range(self.max_workers):
+            worker = threading.Thread(
+                target=self._crawler_worker,
+                name=f"CrawlerWorker-{index}",
+                daemon=True,
+            )
+            worker.start()
+            self._workers.append(worker)
+        threading.Thread(
+            target=self._queue_manager, name="CrawlerQueueManager", daemon=True
+        ).start()
+
+    def _log(self, message: str) -> None:
+        """停止请求后不再打印爬虫日志，避免 Ctrl+C 后仍持续刷屏"""
+        if self.stop_event.is_set():
+            return
+        print(message, flush=True)
 
     def _crawler_worker(self):
         while self.is_running and not self.stop_event.is_set():
@@ -237,8 +253,13 @@ class WebCrawler:
         return session
 
     def _fetch_and_parse(self, url):
+        # 已请求停止时直接返回：不再发起新的网络请求，也不再打印日志
+        if self.stop_event.is_set():
+            return False
         try:
             time.sleep(random.uniform(0.1, 0.5))
+            if self.stop_event.is_set():
+                return False
 
             headers = self._get_headers()
             session = self._get_session()
@@ -256,12 +277,15 @@ class WebCrawler:
                 content = b''
                 for chunk in response.iter_content(chunk_size=65536):
                     content += chunk
+                    # 长响应体分块下载时也能及时响应停止请求
+                    if self.stop_event.is_set():
+                        return False
             finally:
                 response.close()
 
             content_type = response.headers.get('Content-Type', '')
             if 'text/html' not in content_type and 'text/plain' not in content_type:
-                print(f"[Crawler] ✗ {url} → 非HTML内容: {content_type[:50]}", flush=True)
+                self._log(f"[Crawler] ✗ {url} → 非HTML内容: {content_type[:50]}")
                 return False
 
             soup = BeautifulSoup(content, 'html.parser')
@@ -299,7 +323,7 @@ class WebCrawler:
             cleaned_content = self._clean_html(soup)
 
             if not cleaned_content or len(cleaned_content.strip()) < 50:
-                print(f"[Crawler] ✗ {url} → 内容过短({len(cleaned_content.strip())}字符)", flush=True)
+                self._log(f"[Crawler] ✗ {url} → 内容过短({len(cleaned_content.strip())}字符)")
                 return False
 
             self._add_to_cache({
@@ -313,7 +337,7 @@ class WebCrawler:
 
             with self._stats_lock:
                 rate = self._success_count / max(self._attempt_count, 1) * 100
-            print(f"[Crawler] ✓ {url} → {len(cleaned_content)}字符, {len(sub_urls)}链接, +{added_count}入队 (成功率{rate:.1f}%)", flush=True)
+            self._log(f"[Crawler] ✓ {url} → {len(cleaned_content)}字符, {len(sub_urls)}链接, +{added_count}入队 (成功率{rate:.1f}%)")
             return True
 
         except requests.exceptions.ConnectionError as e:
@@ -326,16 +350,16 @@ class WebCrawler:
                 short = "连接超时"
             else:
                 short = reason[:60]
-            print(f"[Crawler] ✗ {url} → {short}", flush=True)
+            self._log(f"[Crawler] ✗ {url} → {short}")
             return False
         except requests.exceptions.TooManyRedirects:
-            print(f"[Crawler] ✗ {url} → 重定向过多", flush=True)
+            self._log(f"[Crawler] ✗ {url} → 重定向过多")
             return False
         except requests.RequestException as e:
-            print(f"[Crawler] ✗ {url} → 请求错误: {str(e)[:60]}", flush=True)
+            self._log(f"[Crawler] ✗ {url} → 请求错误: {str(e)[:60]}")
             return False
         except Exception as e:
-            print(f"[Crawler] ✗ {url} → 解析错误: {str(e)[:60]}", flush=True)
+            self._log(f"[Crawler] ✗ {url} → 解析错误: {str(e)[:60]}")
             return False
 
     def _clean_html(self, soup):
@@ -372,7 +396,7 @@ class WebCrawler:
                             break
                         new_urls.append(url)
                     if new_urls:
-                        print(f"[Crawler] 队列不足({current_size}), 补充{len(new_urls)}个随机URL: {new_urls[0]}...", flush=True)
+                        self._log(f"[Crawler] 队列不足({current_size}), 补充{len(new_urls)}个随机URL: {new_urls[0]}...")
 
                 time.sleep(5)
 
@@ -386,6 +410,9 @@ class WebCrawler:
     def get(self, timeout=10):
         start_time = time.time()
         while True:
+            # 停止后立即返回 None，让主循环马上进入保存/退出分支
+            if self.stop_event.is_set():
+                return None
             with self.cache_lock:
                 if len(self.cache) > 0:
                     data = self.cache.popleft()
@@ -457,17 +484,17 @@ class WebCrawler:
                     'failed_urls': list(self.failed_urls.keys()),
                     'url_queue': list(self.url_queue.queue),
                 }
-            tmp_file = self._STATE_FILE + '.tmp'
+            tmp_file = _STATE_FILE + '.tmp'
             with open(tmp_file, 'w', encoding='utf-8') as f:
                 json.dump(state, f)
-            os.replace(tmp_file, self._STATE_FILE)
+            os.replace(tmp_file, _STATE_FILE)
         except Exception as e:
             logger.warning(f"保存爬虫状态失败: {e}", exc_info=True)
 
     def load_state(self):
         """从 crawler_state.json 恢复爬虫状态，文件不存在或损坏则静默忽略"""
         try:
-            with open(self._STATE_FILE, 'r', encoding='utf-8') as f:
+            with open(_STATE_FILE, 'r', encoding='utf-8') as f:
                 state = json.load(f)
             with self.url_lock:
                 for url in state.get('visited_urls', []):
@@ -487,26 +514,28 @@ class WebCrawler:
         except Exception as e:
             logger.warning(f"加载爬虫状态失败: {e}", exc_info=True)
 
-    def stop(self, timeout=5):
+    def request_stop(self) -> None:
+        """仅置位停止标志：让 get() 立刻返回、工作线程尽快收尾
+
+        与 stop() 分开，是为了在信号处理器里可以「非阻塞」地叫停爬虫，
+        避免在信号处理期间做保存文件 / join 线程这类可能阻塞的操作。
+        """
         self.is_running = False
         self.stop_event.set()
 
+    def stop(self, timeout=2.0):
+        self.request_stop()
+
         self.save_state()
 
-        try:
-            import sys
-            if sys.version_info >= (3, 9):
-                self.executor.shutdown(wait=True, cancel_futures=True)
-            else:
-                self.executor.shutdown(wait=False)
-                start_time = time.time()
-                while time.time() - start_time < timeout:
-                    if not any(t.is_alive() for t in threading.enumerate()
-                              if t != threading.main_thread() and t.name.startswith('ThreadPool')):
-                        break
-                    time.sleep(0.1)
-        except Exception as e:
-            logger.warning(f"线程池关闭异常: {e}", exc_info=True)
+        # join 必须有上限：工作线程可能还卡在 socket 超时（默认 10s）里，
+        # 无限等待会让 Ctrl+C 后的退出流程被拖住，用户感知就是「退不掉」。
+        deadline = time.time() + timeout
+        for worker in self._workers:
+            remaining = max(0.0, deadline - time.time())
+            if remaining <= 0:
+                break
+            worker.join(timeout=remaining)
 
         print("[Crawler] 爬虫已停止", flush=True)
 
