@@ -219,6 +219,8 @@ def _qa_segments(ask: str, think: Optional[str], answer: str, history_context: O
 
 
 _TRAIN_WINDOW_CACHE: Optional[int] = None
+_TRAIN_WINDOW_AVAIL_BASE: Optional[int] = None
+_TRAIN_WINDOW_SHRUNK: bool = False
 
 
 def _auto_train_window() -> int:
@@ -232,13 +234,13 @@ def _auto_train_window() -> int:
     若每次调用都按 mem_get_info() 的瞬时空闲量重算，缓存分配器保留的显存
     会让窗口在训练中途静默塌缩（例如 3360 → 256），长文本被切成大量冷启动
     碎块，训练 loss 下降但生成长文本仍是噪声。
+    例外：若可用显存显著增长（>25%），允许上调一次窗口，避免首次推导时
+    显存恰好被其他分配占用而永久低估。
     """
-    global _TRAIN_WINDOW_CACHE
+    global _TRAIN_WINDOW_CACHE, _TRAIN_WINDOW_AVAIL_BASE, _TRAIN_WINDOW_SHRUNK
     fixed = int(CONFIG.get("train_window", 0))
     if fixed > 0:
         return fixed
-    if _TRAIN_WINDOW_CACHE is not None:
-        return _TRAIN_WINDOW_CACHE
     if not torch.cuda.is_available():
         _TRAIN_WINDOW_CACHE = 1024
         return _TRAIN_WINDOW_CACHE
@@ -249,19 +251,55 @@ def _auto_train_window() -> int:
         return _TRAIN_WINDOW_CACHE
     # free + reserved 才是进程可支配的稳定总量，不受分配器缓存波动影响
     available = free_bytes + torch.cuda.memory_reserved()
+    if _TRAIN_WINDOW_CACHE is not None:
+        # 一旦因真实 OOM 收缩过，窗口只降不升：否则后续显存暂时回升会把窗口
+        # 又调大、再次撑爆，形成「OOM→收缩→放大→再 OOM」的抖动。
+        if _TRAIN_WINDOW_SHRUNK:
+            return _TRAIN_WINDOW_CACHE
+        base = _TRAIN_WINDOW_AVAIL_BASE or 0
+        # 可用显存没有显著增长时沿用缓存，避免窗口在训练中途塌缩；
+        # 只有增长超过 25% 才重新推导，且只允许上调不允许下调。
+        if base <= 0 or available < base * 1.25:
+            return _TRAIN_WINDOW_CACHE
     heads = int(CONFIG["num_heads"])
+    emb = int(CONFIG["emb_size"])
     ratio = float(CONFIG.get("train_mem_ratio", 0.75))
     vocab = int(CONFIG.get("dict_size", 60000))
+    # 有效深度 = 物理层数 × 循环次数：每「层-次」都有独立的注意力与 FFN 激活，
+    # 显存随 depth 线性增长。4 层 × 4 循环 = 16 次应用，若仍按 1 层的经验常数
+    # 推导窗口，窗口会严重超配（实测 4×4 在 2870 窗口下 reserved 达总显存 100.8%，
+    # 溢出到共享内存，整机卡死）。因此 per_sq 与 per_token 都必须乘上 depth。
+    depth = max(1, int(CONFIG.get("num_blocks", 1)) * int(CONFIG.get("num_loops", 1)))
     # 词表线性项：logits 与其梯度各 2B（bf16），熵正则的 log_softmax 中间量约 12B
     per_token = vocab * (4 + (12 if ENTROPY_RL_ENABLED else 0))
-    # 参数 + Adam 状态 + 交叉熵临时量的固定开销
-    fixed_bytes = 0.7 * 1024 ** 3
+    # 每层-次的 O(L) 激活系数由架构推导，而不是写死 14：
+    #   attention 的 q/k/v/o 共 4 个 emb 宽张量；
+    #   SwiGLU 的 gate/up 各 mlp_ratio·emb、乘积 mlp_ratio·emb、down 回 emb，
+    #   合计 3·mlp_ratio + 1。SwiGLUFFN 里 hidden = emb_size × 3，故 mlp_ratio=3，
+    #   总系数 = 4 + 3×3 + 1 = 14（与旧经验值一致，但随架构变化自动跟随）。
+    mlp_ratio = 3
+    act_per_emb = 4 + 3 * mlp_ratio + 1
+    per_token += depth * act_per_emb * emb * 2
+    # 固定开销由「参数量 × 每参数字节数」推导，而不是写死 0.7GB：
+    # fp32 权重(4B) + Adam 一阶矩(4B) + 二阶矩(4B) + fp32 梯度(4B) ≈ 16B/参数，
+    # 另加 CUDA context / 分配器开销。模型变大时窗口会自动收敛，不再超配。
+    try:
+        param_count = sum(p.numel() for p in model.parameters())
+    except Exception:
+        param_count = 0
+    fixed_bytes = param_count * 16 + 0.2 * 1024 ** 3
     budget = max(available * ratio - fixed_bytes, 1.0)
     # 解 per_sq * L² + per_token * L = budget
-    per_sq = max(heads * 8, 1)
+    # 注意力矩阵按 heads × L × 2B 逐层-次保存，故 per_sq 同样随 depth 线性增长
+    per_sq = max(heads * 2 * depth, 1)
     disc = float(per_token) ** 2 + 4 * per_sq * budget
     window = int((-per_token + disc ** 0.5) / (2 * per_sq))
-    _TRAIN_WINDOW_CACHE = max(256, window)
+    # 重新推导时只允许上调，绝不因瞬时波动下调
+    window = max(256, window)
+    if _TRAIN_WINDOW_CACHE is not None:
+        window = max(window, _TRAIN_WINDOW_CACHE)
+    _TRAIN_WINDOW_CACHE = window
+    _TRAIN_WINDOW_AVAIL_BASE = available
     return _TRAIN_WINDOW_CACHE
 
 
@@ -431,9 +469,42 @@ def _train_step(
 
 
 def _shrink_train_window(value: int) -> None:
-    """把窗口缓存下调到指定值，供真实 OOM 后自适应收缩使用"""
-    global _TRAIN_WINDOW_CACHE
+    """把窗口缓存下调到指定值，供真实 OOM / 显存守卫收缩使用"""
+    global _TRAIN_WINDOW_CACHE, _TRAIN_WINDOW_SHRUNK
     _TRAIN_WINDOW_CACHE = max(256, int(value))
+    _TRAIN_WINDOW_SHRUNK = True
+
+
+def _mem_guard_window(window: int) -> int:
+    """运行期显存守卫：已用显存占比超过阈值时主动收缩窗口
+
+    与「按瞬时空闲显存重算」不同，这里只在真实占用超过 guard 阈值时才收缩，
+    且先 empty_cache 释放分配器缓存再判定，避免缓存波动误触发。这样既能在
+    显存吃紧（例如共享内存溢出前）主动降窗避免爆炸，又不会让窗口在训练中途
+    无故塌缩。收缩只降不升，保证后续块不会再撑爆。
+    """
+    if not torch.cuda.is_available():
+        return window
+    try:
+        total = torch.cuda.mem_get_info()[1]
+    except Exception:
+        return window
+    if total <= 0:
+        return window
+    guard = float(CONFIG.get("train_mem_guard_ratio", 0.90))
+    if torch.cuda.memory_reserved() / total <= guard:
+        return window
+    torch.cuda.empty_cache()
+    if torch.cuda.memory_reserved() / total <= guard:
+        return window
+    new_window = max(256, window // 2)
+    if new_window < window:
+        _shrink_train_window(new_window)
+        print(
+            f"[train] 显存占用超过 {guard:.0%}，窗口主动收缩 {window} -> {new_window}",
+            flush=True,
+        )
+    return new_window
 
 
 def train(ask: str = None, think: str = None, answer: str = None, history_context: str = None) -> Optional[float]:
@@ -484,6 +555,8 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
 
     losses: List[float] = []
     while True:
+        # 分块前先做一次显存守卫：占用过高则主动收缩窗口，避免撑爆显存
+        window = _mem_guard_window(window)
         # 携带 KV 时块边界已有真实前文，重叠区不再需要；去掉重叠还能避免
         # 同一批 token 在两个块里被重复计入 loss（旧行为会把重叠区训两遍）
         overlap = 0 if carry_kv else max(1, int(window * overlap_ratio))
@@ -638,6 +711,17 @@ def generation(
     else:
         think_budget = max(1, int(max_new * think_budget_ratio))
 
+    # 思考态最小长度：这是「下限」而非「上限」，不限制思考能写多长，
+    # 只保证不会「一个字都不思考就跳进绿色回答」。
+    # 根因：思考态过去只禁用了 END_GENERATION_TOKEN，THINK_END 完全自由，
+    # 模型可以在 THINK_START 之后的第 1 个 token 就输出 THINK_END，
+    # 于是整段思维链为空、直接切到回答态。数据里只要混有少量
+    # 「think 为空」的样本（_qa_segments 会生成 THINK_START → THINK_END
+    # 的合法序列），模型就学到了「可以跳过思考」，表现为「有时候」不生成思维链。
+    think_min = max(0, int(CONFIG.get("gen_think_min_tokens", 0)))
+    if not thinking_available:
+        think_min = 0
+
     print(f"\n---Generated reply:{RESET}", flush=True)
     thinking_started = bool(thinking_available)
     think_steps = 0
@@ -653,6 +737,9 @@ def generation(
             if think_budget is not None and think_steps >= think_budget:
                 next_id = TextTokenizer.THINK_END_TOKEN
             else:
+                # 思考态未达到最小长度前禁止收束：否则模型可以零思考直接切回答
+                if think_min > 0 and think_steps < think_min:
+                    next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
                 next_id = _sample_next_token(
                     next_logits, generated_ids, temperature, top_k, top_p, repetition_penalty
                 )

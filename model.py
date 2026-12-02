@@ -189,7 +189,10 @@ class MainModel(nn.Module):
             raise ValueError("emb_size must be divisible by num_heads.")
 
         self.num_loops = max(1, int(CONFIG.get("num_loops", 8)))
-        self.num_loops_min = max(1, min(self.num_loops, int(CONFIG.get("num_loops_min", self.num_loops))))
+        # num_loops_min 默认 0 表示「跟随 num_loops」：sandwich 训练的随机深度下限
+        # 不应硬编码，否则改了 num_loops 而下限不变，随机深度范围会被悄悄改变。
+        raw_loops_min = int(CONFIG.get("num_loops_min", 0))
+        self.num_loops_min = self.num_loops if raw_loops_min <= 0 else max(1, min(self.num_loops, raw_loops_min))
         self.loop_depth_random_prob = float(CONFIG.get("loop_depth_random_prob", 0.0))
         self.per_loop_norm = bool(CONFIG.get("per_loop_norm", True))
         self.context_reinject = bool(CONFIG.get("context_reinject", True))
@@ -255,10 +258,13 @@ class MainModel(nn.Module):
             free_bytes, _ = torch.cuda.mem_get_info()
         except Exception:
             return default
+        # free + reserved 才是进程可支配的稳定总量；只看瞬时空闲量会被
+        # 分配器保留的缓存误导，导致预算在训练/生成中途剧烈波动。
+        available = free_bytes + torch.cuda.memory_reserved()
         slots = num_blocks if self.kv_share else self.num_loops * num_blocks
         per_token = 2 * slots * int(CONFIG["emb_size"]) * 2
         ratio = float(CONFIG.get("kv_mem_ratio", 0.25))
-        budget = int(free_bytes * ratio / max(per_token, 1))
+        budget = int(available * ratio / max(per_token, 1))
         return max(self.kv_sink + 128, budget)
 
     def _compress_kv(

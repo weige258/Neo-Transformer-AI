@@ -5,15 +5,15 @@ CONFIG: Dict[str, Any] = {
     "dict_size": 60000,
     "emb_size": 512,
     "num_heads": 8,
-    "num_loops": 8,
-    "num_blocks": 1,
-    "dropout": 0.0,                # 注意：该 dropout 在共享块内每轮循环都施加一次，实际强度约为标称值的 num_loops 倍
+    "num_loops": 4,
+    "num_blocks": 4,
+    "dropout": 0.02,                # 注意：该 dropout 在共享块内每轮循环都施加一次，实际强度约为标称值的 num_loops 倍
     "tie_token_embeddings": True,
     "rope_base": 10000,
     "rope_max_seq_len": 4096,      # RoPE 初始缓存长度（运行时按需自动扩展，非上限）
 
     # ── Loop 上下文压缩 ──
-    "num_loops_min": 6,            # 随机循环深度的下限（sandwich 训练，loop_depth_random_prob>0 时生效）
+    "num_loops_min": 0,            # 0 表示自动跟随 num_loops；>0 时才作为随机深度下限（避免改 num_loops 后下限僵化）
     "loop_depth_random_prob": 0.0, # 训练时随机采样循环深度：默认关闭，使训练深度与推理深度一致
     "per_loop_norm": True,         # 每轮独立 RMSNorm（LoopLM 稳定项）
     "context_reinject": True,      # 每轮零初始化重注入原始上下文
@@ -41,6 +41,7 @@ CONFIG: Dict[str, Any] = {
     # ── 训练（无强制长度上限：超长文本自动分块覆盖）──
     "train_window": 0,             # 单块训练窗口 token 数，0 表示按空闲显存自动推导
     "train_mem_ratio": 0.75,       # 自动推导窗口时允许占用的显存比例（含注意力平方项与词表线性项）
+    "train_mem_guard_ratio": 0.90, # 运行期显存守卫：已用显存占比超过该值即主动收缩窗口，避免溢出到共享内存
     "train_overlap_ratio": 0.125,  # 相邻训练块的重叠比例（保留跨块上下文）
     "train_carry_kv": True,        # 块间携带前一块 KV（前向传递、梯度截断），让后块看见前文
     "base_learning_rate": 3e-4,    # 小模型 + batch=1 场景的最优区间；实测 3e-4 收敛过慢、2e-3 明显过冲
@@ -58,6 +59,7 @@ CONFIG: Dict[str, Any] = {
 
     # ── 生成（无硬长度上限：由模型自身 END 决定，超长上下文自动压缩）──
     "gen_think_budget_ratio": 0.75, # 仅在调用方显式限制总长度时生效：思考预算占总长度的比例
+    "gen_think_min_tokens": 8,     # 思考态最小长度（下限，不是上限）：未达该字符数前禁止收束到 THINK_END，避免零思考直接回答
     "temperature": 0.8,
     "top_k": 50,
     "top_p": 0.95,

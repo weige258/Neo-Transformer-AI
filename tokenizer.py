@@ -20,9 +20,20 @@ class Tokenizer:
 
 
 class TextTokenizer(Tokenizer):
-    # 【修复】将特殊token移到词表末尾，避免与Unicode码点(0-6)冲突
-    # 使用dict_size附近的值，确保不会与普通字符冲突
-    _BASE_OFFSET = 59990  # 基于dict_size=60000的偏移
+    # 特殊 token 放在词表末尾的保留区，偏移随 dict_size 自动推导。
+    # 旧实现硬编码 59990（仅适用于 dict_size=60000）：一旦调小 dict_size，
+    # 特殊 token 就超出词表范围，nn.Embedding / output_linear 取索引会直接报错。
+    # 这里改为「dict_size - 预留数」，dict_size=60000 时仍精确等于 59990，
+    # 与旧权重文件完全兼容；调小 dict_size 时偏移同步下移，不再越界。
+    _SPECIAL_COUNT = 7
+    _SPECIAL_RESERVE = 10  # 末尾预留 10 个位置，其中前 7 个分配给特殊 token
+    _DICT_SIZE = int(CONFIG["dict_size"])
+    if _DICT_SIZE <= _SPECIAL_RESERVE:
+        raise ValueError(
+            f"dict_size={_DICT_SIZE} 过小：至少需要 {_SPECIAL_RESERVE + 1} "
+            f"才能容纳 {_SPECIAL_COUNT} 个特殊 token 与普通字符"
+        )
+    _BASE_OFFSET = _DICT_SIZE - _SPECIAL_RESERVE
     UNKNOWN_TOKEN = _BASE_OFFSET + 0
     START_GENERATION_TOKEN = _BASE_OFFSET + 1
     END_GENERATION_TOKEN = _BASE_OFFSET + 2
@@ -43,9 +54,14 @@ class TextTokenizer(Tokenizer):
         if idx > 0x10FFFF:
             return False
         # 【修复】排除Unicode私用区(U+E000-U+F8FF)
-        # 特殊token 59990-59996 恰落在私用区(U+EA56-U+EA5C)，
+        # dict_size=60000 时特殊 token 59990-59996 恰落在私用区，
         # 不排除则外部输入(如爬虫数据)可直接注入特殊token
         if 0xE000 <= idx <= 0xF8FF:
+            return False
+        # 无论 dict_size 取何值，特殊 token 的保留区都必须排除：
+        # 调小 dict_size 后该区间会落在普通 Unicode 区（如 990-996），
+        # 若不显式排除，真实字符会被编码成特殊 token 导致数据损坏。
+        if TextTokenizer._BASE_OFFSET <= idx < TextTokenizer._BASE_OFFSET + TextTokenizer._SPECIAL_COUNT:
             return False
         return not (TextTokenizer._SURROGATE_START <= idx <= TextTokenizer._SURROGATE_END)
 
