@@ -2,5 +2,6 @@ model.pth
 __pycache__/
 dataset/*
 record.txt
+crawler_state.json
 
 !dataset/dataset_1.json

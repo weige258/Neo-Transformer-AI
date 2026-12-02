@@ -33,10 +33,22 @@ CONFIG: Dict[str, Any] = {
     "gen_repeat_ngram": 8,         # 检测的重复 n-gram 长度（放宽以免误杀合法的重复代码结构）
     "gen_repeat_max": 4,           # 连续重复达到该次数即提前停止
 
-    # ── 无标记强化学习（熵最小化）──
+    # ── 特殊 token 训练信号强化（治「感知不到结束 token」的本）──
+    # END/THINK_END 在每个样本里只出现 1 次，300 token 的样本里只占 ~0.33%
+    # 的梯度，模型几乎没机会在「任意长度的正文之后」见到结束符，于是只会
+    # 在文档末尾极近处预测 END，长上下文下概率降到 1e-6。
+    "end_segment_max_chars": 384,  # 长文本按自然边界切段，每段末尾补 END，让短上下文后也常见 END
+    "end_segment_min_chars": 32,   # 过短的尾段并入前一段，避免产生大量碎片样本
+    "special_token_loss_weight": 15.0,  # 特殊 token 的交叉熵权重（1.0 表示不加权）
+
+    # ── 无标记强化学习（熵下限：防塌缩，而非一味最小化）──
+    # 实测旧策略（无条件压低熵）把生成期熵压到 0.008（ln60000=11），
+    # 峰值 token 独占、其余 token（含 END/THINK_END）相对概率降到 1e-7 量级，
+    # 模型再也「给不出」结束 token 的概率，正是无限生成不停止的成因之一。
+    # 改为「熵低于下限才惩罚」：正常分布不受影响，只在塌缩时把熵推回下限。
     "entropy_rl_enabled": True,
-    "entropy_rl_coef": 0.05,       # 熵最小化项权重
-    "entropy_rl_top_ratio": 0.2,   # 只在高熵 token 上施加熵最小化
+    "entropy_rl_coef": 0.05,       # 熵下限项的权重
+    "entropy_rl_floor": 0.5,       # 熵下限（自然对数）；低于该值才施加惩罚
 
     # ── 训练（无强制长度上限：超长文本自动分块覆盖）──
     "train_window": 0,             # 单块训练窗口 token 数，0 表示按空闲显存自动推导
@@ -63,7 +75,11 @@ CONFIG: Dict[str, Any] = {
     "temperature": 0.8,
     "top_k": 50,
     "top_p": 0.95,
-    "repetition_penalty": 1.1,
+    # 字符级模型不宜用强重复惩罚：惩罚作用于「单个字符」，而空格、e、t、a 等
+    # 高频字符几乎总在最近窗口内，被逐个压制后模型被迫改用生僻字母，产出
+    # councired / oxplex / reastribution 这类假词（长文本越写越乱的主因）。
+    # 这里降到 1.05（近乎无感），真正的死循环交给 gen_repeat_* 的 n-gram 检测兜底。
+    "repetition_penalty": 1.05,
     "gen_repetition_window": 64,   # 重复惩罚只看最近 N 个 token；<=0 表示看全部历史
 
     # ── 系统 ──
