@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 import re
@@ -39,6 +40,55 @@ loss_func = torch.nn.CrossEntropyLoss()
 
 # ── 真实显存不足异常类型（旧版 torch 无 OutOfMemoryError 时退回 RuntimeError）
 _CUDA_OOM: type = getattr(torch.cuda, "OutOfMemoryError", RuntimeError)
+
+# ── 显存硬上限（防止 WDDM 把显存溢出到系统内存）──
+# Windows 下分配器允许「超额」分配：6GB 卡实测 reserved 能涨到 6.09GB，
+# 多出的部分落到系统内存（共享显存），任务管理器表现为「内存 96%、GPU 占用 0%」。
+# 随后 cudaMalloc 在驱动层失败，抛出的是「CUDA error: out of memory」这种
+# 异步粘性错误——它不是 OutOfMemoryError，窗口收缩与重试逻辑完全失效，
+# 每个样本都瞬间 OOM，训练进入无限空转。
+# 设定分数上限后，超限会在 PyTorch 层变成可恢复的 OutOfMemoryError（实测
+# empty_cache 后 reserved 归零、上下文仍可用），既能被 OOM 处理逻辑接住，
+# 也不会再吃掉系统内存。
+_GPU_MEM_FRACTION = float(CONFIG.get("gpu_mem_fraction", 0.85))
+if device.type == "cuda" and _GPU_MEM_FRACTION > 0:
+    try:
+        torch.cuda.set_per_process_memory_fraction(_GPU_MEM_FRACTION)
+    except Exception:
+        pass
+
+
+def gpu_mem_cap_bytes() -> int:
+    """本进程可用的显存上限（字节）；非 CUDA 环境返回 0"""
+    if device.type != "cuda" or _GPU_MEM_FRACTION <= 0:
+        return 0
+    try:
+        return int(torch.cuda.mem_get_info()[1] * _GPU_MEM_FRACTION)
+    except Exception:
+        return 0
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    """判断是否显存不足错误（含驱动层抛出的普通 RuntimeError）
+
+    驱动层分配失败的消息形如「CUDA error: out of memory」，类型只是
+    RuntimeError，不会被 except _CUDA_OOM 捕获，因此必须按消息一并识别，
+    否则窗口收缩与重试不会触发，样本会被反复丢弃。
+    """
+    if isinstance(exc, _CUDA_OOM):
+        return True
+    text = str(exc).lower()
+    return "out of memory" in text or "outofmemory" in text
+
+
+def release_memory() -> None:
+    """释放主机内存与显存分配器缓存，供 OOM 恢复使用"""
+    gc.collect()
+    if device.type == "cuda":
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 # ── 协作式中断（供 Ctrl+C / 外部调用方请求停止）──
 # 单次 train() 可能包含多个分块、耗时数秒，若只在主循环顶部检查退出标志，
@@ -289,6 +339,11 @@ def _auto_train_window() -> int:
         return _TRAIN_WINDOW_CACHE
     # free + reserved 才是进程可支配的稳定总量，不受分配器缓存波动影响
     available = free_bytes + torch.cuda.memory_reserved()
+    # 显存分数上限才是真正的可用边界：WDDM 下 free+reserved 会超出物理显存
+    # （分配器把多出的部分溢出到系统内存），按它推导窗口会得到偏大的值
+    cap = gpu_mem_cap_bytes()
+    if cap > 0:
+        available = min(available, max(cap - torch.cuda.memory_allocated(), 0))
     if _TRAIN_WINDOW_CACHE is not None:
         # 一旦因真实 OOM 收缩过，窗口只降不升：否则后续显存暂时回升会把窗口
         # 又调大、再次撑爆，形成「OOM→收缩→放大→再 OOM」的抖动。
@@ -551,6 +606,22 @@ def _shrink_train_window(value: int) -> None:
     _TRAIN_WINDOW_SHRUNK = True
 
 
+def force_shrink_train_window() -> int:
+    """外部调用方（如连续 OOM 恢复）主动把训练窗口减半，返回新窗口
+
+    单次 train() 内部的收缩只在「当次样本」内重试；若同一批样本反复 OOM，
+    需要把收缩结果持久化到窗口缓存，否则下一次样本仍按旧的大窗口开跑，
+    每个样本都白跑一遍。
+    """
+    window = _auto_train_window()
+    new_window = max(256, window // 2)
+    if new_window >= window:
+        return window
+    _shrink_train_window(new_window)
+    print(f"[train] 连续 OOM，训练窗口主动收缩 {window} -> {new_window}", flush=True)
+    return new_window
+
+
 def _mem_guard_window(window: int) -> int:
     """运行期显存守卫：已用显存占比超过阈值时主动收缩窗口
 
@@ -561,8 +632,10 @@ def _mem_guard_window(window: int) -> int:
     """
     if not torch.cuda.is_available():
         return window
+    # 分母用「分数上限」而不是物理显存：WDDM 下 reserved 可以超过物理显存，
+    # 用物理显存做分母会让占用比例永远低于阈值，守卫形同虚设。
     try:
-        total = torch.cuda.mem_get_info()[1]
+        total = gpu_mem_cap_bytes() or torch.cuda.mem_get_info()[1]
     except Exception:
         return window
     if total <= 0:
@@ -655,11 +728,15 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
                     losses.append(value)
                 carried = _detach_cache(cache) if use_cache else None
             break
-        except _CUDA_OOM:
-            # 只有在真实 OOM 时才收缩窗口（不是按瞬时空闲显存重算，
-            # 否则分配器缓存会让窗口在训练中一路塌缩成冷启动碎块）
+        except RuntimeError as e:
+            # 只有真实 OOM 才收缩窗口重试（不是按瞬时空闲显存重算，
+            # 否则分配器缓存会让窗口在训练中一路塌缩成冷启动碎块）。
+            # 必须按消息识别：驱动层 OOM 抛的是普通 RuntimeError，
+            # 用 except _CUDA_OOM 会漏掉，导致窗口永不收缩、样本被反复丢弃。
+            if not is_oom_error(e):
+                raise
             optimizer.zero_grad(set_to_none=True)
-            torch.cuda.empty_cache()
+            release_memory()
             if window <= 256:
                 raise
             window = max(256, window // 2)

@@ -38,6 +38,44 @@ _model_obj = None
 _optimizer_obj = None
 
 _shutdown_requested = False
+_consecutive_oom = 0
+
+
+def _is_oom_like(message: str) -> bool:
+    """按消息判断是否显存不足（驱动层 OOM 只是普通 RuntimeError）"""
+    text = message.lower()
+    return "out of memory" in text or "outofmemory" in text
+
+
+def _release_gpu_memory() -> None:
+    """释放主机内存与显存分配器缓存"""
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+
+
+def _cuda_alive() -> bool:
+    """试探 CUDA 上下文是否仍可用
+
+    驱动层 OOM（「CUDA error: out of memory」）是异步报错，一旦上下文进入
+    错误态，后续每个算子都会立刻失败。此时继续循环只会空转（任务管理器里
+    GPU 占用 0%），必须保存模型并重启进程，否则永远训不进去。
+    """
+    try:
+        probe = torch.zeros(1, device="cuda")
+        probe.add_(1.0)
+        torch.cuda.synchronize()
+        return True
+    except Exception:
+        return False
 
 
 def _interruptible_sleep(seconds: float) -> None:
@@ -150,7 +188,7 @@ def _print_status():
 _wait_counter = 0
 
 def main() -> None:
-    global _wait_counter, local_training_rounds
+    global _wait_counter, local_training_rounds, _consecutive_oom
 
     _create_crawler()
 
@@ -198,12 +236,30 @@ def main() -> None:
                 train(answer=text)
             except RuntimeError as e:
                 error_msg = str(e)
-                if "out of memory" in error_msg.lower():
-                    logging.warning(f"CUDA OOM，跳过此样本")
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                        torch.cuda.synchronize()
-                    _optimizer_obj.zero_grad(set_to_none=True)
+                if _is_oom_like(error_msg):
+                    _consecutive_oom += 1
+                    logging.warning(
+                        f"CUDA OOM（连续第 {_consecutive_oom} 次），释放显存后继续"
+                    )
+                    _release_gpu_memory()
+                    # 上下文已损坏时继续循环只会无限空转（GPU 占用 0%），
+                    # 保存模型并退出，由用户重启进程重新拿到干净的上下文
+                    if not _cuda_alive():
+                        logging.critical(
+                            "CUDA 上下文已损坏（驱动层 OOM 后不可恢复），"
+                            "保存模型并退出进程，请重新启动训练"
+                        )
+                        _hard_exit()
+                    # 连续 OOM 说明窗口仍偏大：把收缩结果持久化，
+                    # 否则每个样本都会按旧的大窗口白跑一遍
+                    if _consecutive_oom >= 2:
+                        try:
+                            import main as _main
+                            _main.force_shrink_train_window()
+                        except Exception:
+                            pass
+                    if _optimizer_obj is not None:
+                        _optimizer_obj.zero_grad(set_to_none=True)
                     continue
                 elif "nan" in error_msg.lower():
                     logging.error(f"NaN训练错误，跳过此样本")
@@ -219,6 +275,7 @@ def main() -> None:
                     _optimizer_obj.zero_grad(set_to_none=True)
                 continue
 
+            _consecutive_oom = 0
             local_training_rounds += 1
 
             if local_training_rounds % 50 == 0:

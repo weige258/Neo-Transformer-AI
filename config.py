@@ -86,5 +86,11 @@ CONFIG: Dict[str, Any] = {
     "device": "cuda",
     "seed": 42,
     "use_tf32": True,
+    # 本进程允许占用的显存上限（占物理显存的比例）。Windows 的 WDDM 允许
+    # 分配器超额分配并把多出的部分溢出到系统内存，实测 6GB 卡上 reserved
+    # 能涨到 6.09GB、系统内存被吃满，随后驱动层分配失败抛出粘性的
+    # 「CUDA error: out of memory」，训练会陷入无限空转。设上限后超限会在
+    # PyTorch 层变成可恢复的 OutOfMemoryError，由窗口收缩逻辑正常处理。
+    "gpu_mem_fraction": 0.85,
     
 }
