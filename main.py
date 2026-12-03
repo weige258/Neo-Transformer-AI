@@ -203,6 +203,7 @@ optimizer = torch.optim.AdamW(
 CHECKPOINT_PATH = "model.pth"
 GRAD_ACCUM = max(1, int(CONFIG.get("gradient_accumulation_steps", 1)))
 MAX_GRAD_NORM = float(CONFIG.get("max_grad_norm", 1.0))
+GRAD_SKIP_THRESHOLD = float(CONFIG.get("grad_skip_threshold", 1e4))
 
 training_rounds = 0
 optimizer_step_count = 0
@@ -218,6 +219,11 @@ def save_checkpoint(force: bool = False) -> None:
         torch.save({
             "model": model.state_dict(),
             "optimizer_step_count": optimizer_step_count,
+            # 只存 Adam 的动量（exp_avg / exp_avg_sq），不存 param_groups：
+            # 学习率等超参必须以 config.py 为唯一来源，否则改配置会被旧值静默覆盖。
+            # 不存动量的话，每次重启都从零开始，首步等价于全幅 sign 更新，
+            # 反复重启会把权重逐步踢出健康区间。
+            "optimizer_state": optimizer.state_dict()["state"],
         }, tmp_path)
         os.replace(tmp_path, CHECKPOINT_PATH)
         print(f"[Checkpoint] saved at step {optimizer_step_count} -> {CHECKPOINT_PATH}", flush=True)
@@ -242,6 +248,15 @@ def load_checkpoint() -> None:
         model.load_state_dict(state)
         if isinstance(checkpoint, dict):
             optimizer_step_count = int(checkpoint.get("optimizer_step_count", 0))
+        # 恢复 Adam 动量（仅 state，不含 param_groups），让重启后的更新量与连续训练一致
+        if isinstance(checkpoint, dict) and checkpoint.get("optimizer_state"):
+            try:
+                opt_state = optimizer.state_dict()
+                opt_state["state"] = checkpoint["optimizer_state"]
+                optimizer.load_state_dict(opt_state)
+                print("已恢复 Adam 动量，重启不再出现冷启动跳变", flush=True)
+            except Exception as e:
+                print(f"Warning: 恢复优化器动量失败，将以零动量继续: {e}", flush=True)
         lr = float(CONFIG.get("base_learning_rate", 3e-4))
         print(
             f"Loaded weights from {CHECKPOINT_PATH} (step {optimizer_step_count}) | "
@@ -525,11 +540,14 @@ def _train_step(
     pos_offset: int = 0,
     past_key_values=None,
     use_cache: bool = False,
+    loss_scale: float = 1.0,
+    do_step: bool = True,
 ) -> Tuple[Optional[float], object]:
     """在单个窗口上完成一次前向 / 反向 / 参数更新
 
     past_key_values 非空时，本块会复用前一块的 KV（训练与推理一致）；
     use_cache=True 时返回本块产出的 KV，供下一块继续携带。
+    do_step=False 时只累积梯度不更新参数，由调用方按 token 预算攒够后再更新。
     """
     global training_rounds, optimizer_step_count
 
@@ -566,17 +584,29 @@ def _train_step(
         optimizer.zero_grad(set_to_none=True)
         return None, cache
 
-    scaled_loss = loss / GRAD_ACCUM
+    # 按 token 预算缩放：每块 loss 已是该块 token 的均值，乘以「本块占预算的比例」
+    # 后，累积到预算时的总梯度等于「预算内所有 token 的平均梯度」，与切块大小无关。
+    scaled_loss = loss * loss_scale / GRAD_ACCUM
     if scaler.is_enabled():
         scaler.scale(scaled_loss).backward()
     else:
         scaled_loss.backward()
 
     training_rounds += 1
-    if training_rounds % GRAD_ACCUM == 0:
+    if do_step:
         if scaler.is_enabled():
             scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), MAX_GRAD_NORM)
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), MAX_GRAD_NORM)
+        grad_norm_value = float(grad_norm.item()) if torch.is_tensor(grad_norm) else float(grad_norm)
+        # 熔断：数值发散时宁可丢弃本次更新，也不让爆炸梯度写进权重
+        if not math.isfinite(grad_norm_value) or grad_norm_value > GRAD_SKIP_THRESHOLD:
+            optimizer.zero_grad(set_to_none=True)
+            print(
+                f"[train] 梯度异常 norm={grad_norm_value:.3g} 超过熔断阈值 "
+                f"{GRAD_SKIP_THRESHOLD:.1e}，丢弃本次更新",
+                flush=True,
+            )
+            return None, cache
         if scaler.is_enabled():
             scaler.step(optimizer)
             scaler.update()
@@ -585,6 +615,17 @@ def _train_step(
         optimizer.zero_grad(set_to_none=True)
         optimizer_step_count += 1
         save_checkpoint()
+
+        # 权重尺度巡检：绑定词表的范数一旦持续增长，logits 会饱和成「自信且错」，
+        # CE 与梯度随之爆炸。这里定期打印，便于在发散早期发现异常。
+        health_interval = int(CONFIG.get("health_log_interval", 2000))
+        if health_interval > 0 and optimizer_step_count % health_interval == 0:
+            emb_norm = model.token_embedding.weight.detach().float().norm().item()
+            print(
+                f"[health] step={optimizer_step_count} emb_norm={emb_norm:.1f} "
+                f"grad_norm={grad_norm_value:.2f} lr={optimizer.param_groups[0]['lr']:.2e}",
+                flush=True,
+            )
 
     record_loss(loss_value)
 
@@ -713,6 +754,10 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
         losses.clear()
         carried = None
         last_index = len(chunks) - 1
+        # 按 token 预算累积梯度：攒够预算或到样本末尾才更新一次参数。
+        # 这样「窗口被显存守卫收缩」不会放大更新频率，等效学习率保持恒定。
+        budget = max(1, int(CONFIG.get("train_batch_tokens", 1024)))
+        accumulated = 0
         try:
             for index, (chunk_tokens, chunk_mask, chunk_start) in enumerate(chunks):
                 # 协作式中断：每个块开始前检查一次，Ctrl+C 后最多再等一个块
@@ -721,11 +766,18 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
                     optimizer.zero_grad(set_to_none=True)
                     return None
                 use_cache = carry_kv and index < last_index
+                chunk_len = int(chunk_tokens.numel())
+                loss_scale = min(chunk_len, budget) / budget
+                accumulated += chunk_len
+                do_step = accumulated >= budget or index == last_index
                 value, cache = _train_step(
-                    chunk_tokens, chunk_mask, chunk_start, carried, use_cache
+                    chunk_tokens, chunk_mask, chunk_start, carried, use_cache,
+                    loss_scale=loss_scale, do_step=do_step,
                 )
                 if value is not None:
                     losses.append(value)
+                if do_step:
+                    accumulated = 0
                 carried = _detach_cache(cache) if use_cache else None
             break
         except RuntimeError as e:
