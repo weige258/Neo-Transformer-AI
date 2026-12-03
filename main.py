@@ -122,47 +122,6 @@ def _compress_long_text(text: Optional[str]) -> Optional[str]:
     return "\n".join(lines)
 
 
-_SENTENCE_END = re.compile(r"[。！？；.!?;\n]")
-
-
-def _split_text_natural(text: str, max_chars: int, min_chars: int) -> List[str]:
-    """按自然边界把长文本切成不超过 max_chars 的段
-
-    用于让 END 出现在「任意长度的正文之后」，而不只是文档最末尾。
-    优先在换行处切，其次句末标点，再退化为空格，实在没有边界才硬切。
-    切点要求至少达到窗口一半，避免在开头一个标点就断出大量碎片；
-    过短的尾段并入前一段。
-    """
-    if not text:
-        return []
-    if max_chars <= 0 or len(text) <= max_chars:
-        return [text]
-
-    segments: List[str] = []
-    pos = 0
-    total = len(text)
-    min_cut = max(1, max_chars // 2)
-    while pos < total:
-        end = min(total, pos + max_chars)
-        if end >= total:
-            segments.append(text[pos:])
-            break
-        window = text[pos:end]
-        cut = -1
-        for match in _SENTENCE_END.finditer(window):
-            cut = match.end()
-        if cut < min_cut:
-            space = window.rfind(" ")
-            cut = space + 1 if space >= min_cut else len(window)
-        segments.append(text[pos:pos + cut])
-        pos += cut
-
-    if len(segments) >= 2 and len(segments[-1]) < max(1, min_chars):
-        segments[-2] += segments[-1]
-        segments.pop()
-    return segments
-
-
 def _is_degenerate_repeat(ids: List[int]) -> bool:
     """自动检测生成是否陷入重复循环，用于提前终止以节省 token"""
     if not bool(CONFIG.get("gen_repeat_stop_enabled", False)):
@@ -289,21 +248,11 @@ def _qa_segments(ask: str, think: Optional[str], answer: str, history_context: O
         segments.append((TextTokenizer.encode(think), True))
     segments.append((TextTokenizer.THINK_END_TOKEN, True))
 
-    # 长回答按自然边界切段，每段末尾补 END，段间用 START 重新开始：
-    # 「END 只在文档最末尾出现一次」会让模型认为 END 是「文档结束」这种
-    # 全局事件，长上下文下根本给不出它的概率（实测降到 1e-6），于是无限
-    # 生成停不下来。切段后模型能在任意长度的正文之后见到 END，学会按自然
-    # 边界收束。短回答（<= max_chars）仍原样生成「回答 + END」，行为不变。
-    answer_pieces = _split_text_natural(
-        answer,
-        int(CONFIG.get("end_segment_max_chars", 384)),
-        int(CONFIG.get("end_segment_min_chars", 32)),
-    )
-    for index, piece in enumerate(answer_pieces):
-        segments.append((TextTokenizer.encode(piece), True))
-        segments.append((TextTokenizer.END_GENERATION_TOKEN, True))
-        if index < len(answer_pieces) - 1:
-            segments.append((TextTokenizer.START_GENERATION_TOKEN, True))
+    # 回答 + END，END 只在整条样本末尾出现一次。不做任何切段或位置多样化：
+    # 人为让 END 频繁出现在正文中间，模型会学成「见到句号/换行就可能收束」，
+    # 从而在生成时提前早停，正是要避免的行为。
+    segments.append((TextTokenizer.encode(answer), True))
+    segments.append((TextTokenizer.END_GENERATION_TOKEN, True))
     return segments
 
 
@@ -477,29 +426,33 @@ def _chunked_ce(
     target: torch.Tensor,
     weights: Optional[torch.Tensor] = None,
     chunk: int = 1024,
-) -> torch.Tensor:
-    """分段计算交叉熵，避免一次性为整段序列分配 fp32 词表概率
+) -> Tuple[torch.Tensor, float]:
+    """分段计算交叉熵，返回 (反传用 loss, 记录用 loss)
 
     CrossEntropyLoss 内部要把 logits 升到 fp32 做 log_softmax，3550 token ×
     60000 词表 = 约 850MB 临时张量。按 1024 行分段后临时张量降到约 250MB，
     且数学上与整段一次计算完全等价（sum 后按有效 token 数取均值）。
 
-    weights 非空时改为「按权重总和归一化的加权平均」：结束类 token 提权后
-    整体 loss 尺度基本不变，不会因为加权而放大学习率。
+    weights 非空时反传用「按权重总和归一化的加权平均」：结束类 token 提权后
+    整体 loss 尺度基本不变，不会因为加权而放大学习率。但记录值仍返回不加权
+    的均值，保证 loss 曲线与历史记录同一口径、可横向比较。
     """
     total = pred.size(0)
     if weights is None:
         if total <= chunk:
-            return loss_func(pred, target)
+            value = loss_func(pred, target)
+            return value, float(value.item())
         acc = torch.zeros((), device=pred.device, dtype=torch.float32)
         for start in range(0, total, chunk):
             acc = acc + F.cross_entropy(
                 pred[start:start + chunk], target[start:start + chunk], reduction="sum"
             )
-        return acc / total
+        value = acc / total
+        return value, float(value.item())
 
     acc = torch.zeros((), device=pred.device, dtype=torch.float32)
     denom = torch.zeros((), device=pred.device, dtype=torch.float32)
+    plain = torch.zeros((), device=pred.device, dtype=torch.float32)
     for start in range(0, total, chunk):
         piece_pred = pred[start:start + chunk]
         piece_target = target[start:start + chunk]
@@ -507,7 +460,8 @@ def _chunked_ce(
         per_token = F.cross_entropy(piece_pred, piece_target, reduction="none")
         acc = acc + (per_token * piece_weight).sum()
         denom = denom + piece_weight.sum()
-    return acc / denom.clamp_min(1e-8)
+        plain = plain + per_token.sum()
+    return acc / denom.clamp_min(1e-8), float((plain / total).item())
 
 
 def _train_step(
@@ -542,7 +496,7 @@ def _train_step(
         pred, target = _masked_loss_slices(logits, tokens_gpu, target_mask)
         if pred is None:
             return None, cache
-        ce_loss = _chunked_ce(pred, target, _token_loss_weights(target))
+        ce_loss, ce_plain = _chunked_ce(pred, target, _token_loss_weights(target))
 
     entropy_value = 0.0
     if ENTROPY_RL_ENABLED and pred.size(0) > 0:
@@ -552,7 +506,7 @@ def _train_step(
     else:
         loss = ce_loss
 
-    loss_value = float(ce_loss.item())
+    loss_value = ce_plain
     if not math.isfinite(loss_value):
         optimizer.zero_grad(set_to_none=True)
         return None, cache
@@ -650,27 +604,15 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
         return None
 
     if ask is None:
-        # 纯文本训练：按自然边界切段，每段 START + 正文 + END
-        # 与对话样本同理：END 不能只在整篇最末尾出现一次，否则模型把 END
-        # 当成「文档结束」这种全局事件，长上下文下给不出概率、停不下来。
-        pieces = _split_text_natural(
-            _compress_long_text(answer),
-            int(CONFIG.get("end_segment_max_chars", 384)),
-            int(CONFIG.get("end_segment_min_chars", 32)),
-        )
-        if not pieces:
+        # 纯文本训练：START + 正文 + END（END 只在末尾出现一次）
+        text_tensor = TextTokenizer.encode(_compress_long_text(answer))
+        if text_tensor.numel() < 2:
             return None
-        segments: List[Tuple[torch.Tensor | int, bool]] = []
-        for piece in pieces:
-            piece_tensor = TextTokenizer.encode(piece)
-            if piece_tensor.numel() == 0:
-                continue
-            segments.append((TextTokenizer.START_GENERATION_TOKEN, True))
-            segments.append((piece_tensor, True))
-            segments.append((TextTokenizer.END_GENERATION_TOKEN, True))
-        if not segments:
-            return None
-        train_tensor, mask = _build_train_sequence(segments)
+        train_tensor, mask = _build_train_sequence([
+            (TextTokenizer.START_GENERATION_TOKEN, True),
+            (text_tensor, True),
+            (TextTokenizer.END_GENERATION_TOKEN, True),
+        ])
     else:
         if not answer:
             return None
