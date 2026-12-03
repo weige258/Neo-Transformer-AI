@@ -84,11 +84,12 @@ CONFIG: Dict[str, Any] = {
     "temperature": 0.8,
     "top_k": 50,
     "top_p": 0.95,
-    # 字符级模型不宜用强重复惩罚：惩罚作用于「单个字符」，而空格、e、t、a 等
-    # 高频字符几乎总在最近窗口内，被逐个压制后模型被迫改用生僻字母，产出
-    # councired / oxplex / reastribution 这类假词（长文本越写越乱的主因）。
-    # 这里降到 1.05（近乎无感），真正的死循环交给 gen_repeat_* 的 n-gram 检测兜底。
-    "repetition_penalty": 1.05,
+    # 字符级模型必须关闭重复惩罚（默认 1.0 = 无惩罚）。
+    # 惩罚作用于「单个字符」，而中文里「的/是/在/了」几乎每隔十几字就出现一次，
+    # 永远落在 gen_repetition_window 内被持续压制；模型被迫改用生僻字，
+    # 长文本越写越乱。实测同一权重下：rp=1.0 前 400 字匹配 97%，rp=1.10 掉到 56%，
+    # rp=1.20 掉到 34%。真正的死循环交给 gen_repeat_* 的 n-gram 检测兜底。
+    "repetition_penalty": 1.0,
     "gen_repetition_window": 64,   # 重复惩罚只看最近 N 个 token；<=0 表示看全部历史
 
     # ── 系统 ──

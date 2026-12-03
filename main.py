@@ -492,10 +492,13 @@ def _token_loss_weights(target: torch.Tensor) -> Optional[torch.Tensor]:
 
 
 def _chunked_ce(
-    pred: torch.Tensor,
-    target: torch.Tensor,
+    pred: Optional[torch.Tensor],
+    target: Optional[torch.Tensor],
     weights: Optional[torch.Tensor] = None,
     chunk: int = 1024,
+    tail_pred: Optional[torch.Tensor] = None,
+    tail_target: Optional[torch.Tensor] = None,
+    tail_weight: float = 1.0,
 ) -> Tuple[torch.Tensor, float]:
     """分段计算交叉熵，返回 (反传用 loss, 记录用 loss)
 
@@ -506,31 +509,41 @@ def _chunked_ce(
     weights 非空时反传用「按权重总和归一化的加权平均」：结束类 token 提权后
     整体 loss 尺度基本不变，不会因为加权而放大学习率。但记录值仍返回不加权
     的均值，保证 loss 曲线与历史记录同一口径、可横向比较。
-    """
-    total = pred.size(0)
-    if weights is None:
-        if total <= chunk:
-            value = loss_func(pred, target)
-            return value, float(value.item())
-        acc = torch.zeros((), device=pred.device, dtype=torch.float32)
-        for start in range(0, total, chunk):
-            acc = acc + F.cross_entropy(
-                pred[start:start + chunk], target[start:start + chunk], reduction="sum"
-            )
-        value = acc / total
-        return value, float(value.item())
 
-    acc = torch.zeros((), device=pred.device, dtype=torch.float32)
-    denom = torch.zeros((), device=pred.device, dtype=torch.float32)
-    plain = torch.zeros((), device=pred.device, dtype=torch.float32)
-    for start in range(0, total, chunk):
-        piece_pred = pred[start:start + chunk]
-        piece_target = target[start:start + chunk]
-        piece_weight = weights[start:start + chunk]
-        per_token = F.cross_entropy(piece_pred, piece_target, reduction="none")
-        acc = acc + (per_token * piece_weight).sum()
-        denom = denom + piece_weight.sum()
-        plain = plain + per_token.sum()
+    tail_pred / tail_target 是块末尾那一个「跨块目标」：本块最后一个位置的
+    logits 预测的是下一块的首 token，它不在本块的 token 切片里，因此必须单独
+    作为一项计入（详见 _train_step 的说明）。pred 可以为 None（本块没有任何
+    主损失位置，只有跨块目标时）。
+    """
+    ref = pred if pred is not None else tail_pred
+    if ref is None:
+        return torch.zeros(()), 0.0
+    acc = torch.zeros((), device=ref.device, dtype=torch.float32)
+    denom = torch.zeros((), device=ref.device, dtype=torch.float32)
+    plain = torch.zeros((), device=ref.device, dtype=torch.float32)
+    total = 0
+    if pred is not None:
+        total = int(pred.size(0))
+        for start in range(0, total, chunk):
+            piece_pred = pred[start:start + chunk]
+            piece_target = target[start:start + chunk]
+            per_token = F.cross_entropy(piece_pred, piece_target, reduction="none")
+            if weights is None:
+                acc = acc + per_token.sum()
+                denom = denom + per_token.numel()
+            else:
+                piece_weight = weights[start:start + chunk]
+                acc = acc + (per_token * piece_weight).sum()
+                denom = denom + piece_weight.sum()
+            plain = plain + per_token.sum()
+    if tail_pred is not None and tail_target is not None:
+        tail_ce = F.cross_entropy(tail_pred, tail_target, reduction="none").sum()
+        acc = acc + tail_ce * tail_weight
+        denom = denom + tail_weight
+        plain = plain + tail_ce
+        total += 1
+    if total <= 0:
+        return acc, 0.0
     return acc / denom.clamp_min(1e-8), float((plain / total).item())
 
 
@@ -542,12 +555,20 @@ def _train_step(
     use_cache: bool = False,
     loss_scale: float = 1.0,
     do_step: bool = True,
+    tail_token: Optional[int] = None,
 ) -> Tuple[Optional[float], object]:
     """在单个窗口上完成一次前向 / 反向 / 参数更新
 
     past_key_values 非空时，本块会复用前一块的 KV（训练与推理一致）；
     use_cache=True 时返回本块产出的 KV，供下一块继续携带。
     do_step=False 时只累积梯度不更新参数，由调用方按 token 预算攒够后再更新。
+
+    tail_token 是本块末尾那个「跨块目标」：本块最后一个位置的 logits 预测的
+    是下一块的首 token，而它不在本块的 token 切片里。旧实现只做
+    logits[:-1] ↔ tokens[1:] 的对齐，于是每个块的首 token（位置 1024、
+    2048、3072 …）永远拿不到梯度——模型从没学过「在该位置该输出什么」。
+    生成时一旦走到该位置，就只能在没训练过的分布上采样，一错到底、后文全崩。
+    这里把该位置单独作为一项计入 loss，使块边界与块内部获得同样的监督。
     """
     global training_rounds, optimizer_step_count
 
@@ -555,7 +576,8 @@ def _train_step(
         return None, None
 
     target_mask = mask[1:].to(device)
-    if not bool(target_mask.any()):
+    has_main = bool(target_mask.any())
+    if not has_main and tail_token is None:
         return None, None
 
     model.train()
@@ -566,13 +588,26 @@ def _train_step(
             logits, cache = out
         else:
             logits, cache = out, None
-        pred, target = _masked_loss_slices(logits, tokens_gpu, target_mask)
-        if pred is None:
+        pred = target = weights = None
+        if has_main:
+            pred, target = _masked_loss_slices(logits, tokens_gpu, target_mask)
+            if pred is not None:
+                weights = _token_loss_weights(target)
+        tail_pred = None
+        tail_target = None
+        tail_weight = 1.0
+        if tail_token is not None:
+            tail_pred = logits[-1:]
+            tail_target = torch.tensor([tail_token], device=device, dtype=torch.long)
+            tail_weight = SPECIAL_TOKEN_LOSS_WEIGHT if tail_token in _SPECIAL_LOSS_IDS else 1.0
+        if pred is None and tail_pred is None:
             return None, cache
-        ce_loss, ce_plain = _chunked_ce(pred, target, _token_loss_weights(target))
+        ce_loss, ce_plain = _chunked_ce(
+            pred, target, weights, tail_pred=tail_pred, tail_target=tail_target, tail_weight=tail_weight
+        )
 
     entropy_value = 0.0
-    if ENTROPY_RL_ENABLED and pred.size(0) > 0:
+    if ENTROPY_RL_ENABLED and pred is not None and pred.size(0) > 0:
         entropy_loss = _entropy_floor_penalty(pred)
         entropy_value = float(entropy_loss.item())
         loss = ce_loss + ENTROPY_RL_COEF * entropy_loss
@@ -742,6 +777,14 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
     carry_kv = bool(CONFIG.get("train_carry_kv", True))
     overlap_ratio = float(CONFIG.get("train_overlap_ratio", 0.125))
     window = _auto_train_window()
+    budget = max(1, int(CONFIG.get("train_batch_tokens", 1024)))
+    # 单块 token 数不得超过预算：当 window > budget 时，chunk_len 会超过预算，
+    # loss_scale = min(chunk_len, budget)/budget 被截断为 1.0、每块单独 step，
+    # 长样本每 token 等效梯度 = 1/chunk_len（实测 window=1834 时 1/1834），
+    # 而短样本累积到预算后 = 1/budget（1/1024），长样本等效学习率被系统性
+    # 压低 1.79 倍、学得更慢，正是长文本在行首/缩进等低频位置更容易发散的原因之一。
+    # 把窗口压到预算后，每块都能按 chunk_len/budget 正常累积，长短样本一致。
+    window = min(window, budget)
 
     losses: List[float] = []
     while True:
@@ -756,7 +799,7 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
         last_index = len(chunks) - 1
         # 按 token 预算累积梯度：攒够预算或到样本末尾才更新一次参数。
         # 这样「窗口被显存守卫收缩」不会放大更新频率，等效学习率保持恒定。
-        budget = max(1, int(CONFIG.get("train_batch_tokens", 1024)))
+        # budget 已在循环外定义（且 window 已压到不超过 budget）。
         accumulated = 0
         try:
             for index, (chunk_tokens, chunk_mask, chunk_start) in enumerate(chunks):
@@ -770,9 +813,21 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
                 loss_scale = min(chunk_len, budget) / budget
                 accumulated += chunk_len
                 do_step = accumulated >= budget or index == last_index
+                # 块末尾位置预测的是下一块的首 token，不在本块切片内，
+                # logits[:-1] ↔ tokens[1:] 的常规对齐覆盖不到它。只有下一块
+                # 正好从该位置起始（无重叠）时才需要单独补一项，否则会重复计入。
+                end = chunk_start + chunk_len
+                tail_token = None
+                if (
+                    index < last_index
+                    and end == chunks[index + 1][2]
+                    and end < train_tensor.numel()
+                    and bool(mask[end])
+                ):
+                    tail_token = int(train_tensor[end])
                 value, cache = _train_step(
                     chunk_tokens, chunk_mask, chunk_start, carried, use_cache,
-                    loss_scale=loss_scale, do_step=do_step,
+                    loss_scale=loss_scale, do_step=do_step, tail_token=tail_token,
                 )
                 if value is not None:
                     losses.append(value)
