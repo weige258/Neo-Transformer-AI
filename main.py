@@ -111,15 +111,6 @@ def abort_requested() -> bool:
     """是否已请求中断"""
     return _ABORT_EVENT.is_set()
 
-# ── 特殊 token 训练信号强化 ──
-# 结束类 token 是「何时收束」的唯一信号，但每个样本里只出现 1 次，
-# 在几百 token 的样本中只占不到 1% 的梯度，几乎被正文淹没。
-SPECIAL_TOKEN_LOSS_WEIGHT = float(CONFIG.get("special_token_loss_weight", 1.0))
-_SPECIAL_LOSS_IDS = (
-    TextTokenizer.END_GENERATION_TOKEN,
-    TextTokenizer.THINK_END_TOKEN,
-)
-
 # ── 无标记强化学习（熵下限，RENT 式）──
 ENTROPY_RL_ENABLED = bool(CONFIG.get("entropy_rl_enabled", False))
 ENTROPY_RL_COEF = float(CONFIG.get("entropy_rl_coef", 0.05))
@@ -524,37 +515,22 @@ def _masked_loss_slices(logits: torch.Tensor, tokens_gpu: torch.Tensor, target_m
     return logits[:-1][target_mask], tokens_gpu[1:][target_mask]
 
 
-def _token_loss_weights(target: torch.Tensor) -> Optional[torch.Tensor]:
-    """为每个目标位置生成交叉熵权重，结束类 token 提权
-
-    返回 None 表示不加权（权重为 1.0 时直接走原路径，零额外开销）。
-    """
-    if SPECIAL_TOKEN_LOSS_WEIGHT <= 1.0:
-        return None
-    weights = torch.ones_like(target, dtype=torch.float32)
-    for token_id in _SPECIAL_LOSS_IDS:
-        weights[target == token_id] = SPECIAL_TOKEN_LOSS_WEIGHT
-    return weights
-
-
 def _chunked_ce(
     pred: Optional[torch.Tensor],
     target: Optional[torch.Tensor],
-    weights: Optional[torch.Tensor] = None,
     chunk: int = 1024,
     tail_pred: Optional[torch.Tensor] = None,
     tail_target: Optional[torch.Tensor] = None,
-    tail_weight: float = 1.0,
-) -> Tuple[torch.Tensor, float, Optional[torch.Tensor], int, float]:
-    """分段计算交叉熵，返回 (反传用 loss, 记录用 loss, 逐 token CE, 误判数)
+) -> Tuple[torch.Tensor, float, Optional[torch.Tensor], int, int]:
+    """分段计算交叉熵，返回 (反传用 loss, 记录用 loss, 逐 token CE, 误判数, 监督数)
 
     CrossEntropyLoss 内部要把 logits 升到 fp32 做 log_softmax，3550 token ×
     60000 词表 = 约 850MB 临时张量。按 1024 行分段后临时张量降到约 250MB，
     且数学上与整段一次计算完全等价（sum 后按有效 token 数取均值）。
 
-    weights 非空时反传用「按权重总和归一化的加权平均」：结束类 token 提权后
-    整体 loss 尺度基本不变，不会因为加权而放大学习率。但记录值仍返回不加权
-    的均值，保证 loss 曲线与历史记录同一口径、可横向比较。
+    不做任何逐 token 加权：CE 的 softmax 已自带正确归一化，人为放大个别
+    token 的权重只会在共享梯度方向上反复累加、把正文梯度挤掉（实测 W=15
+    时正文梯度仅剩 1.9%）。特殊 token 的感知靠样本分布而非提权解决。
 
     tail_pred / tail_target 是块末尾那一个「跨块目标」：本块最后一个位置的
     logits 预测的是下一块的首 token，它不在本块的 token 切片里，因此必须单独
@@ -582,19 +558,14 @@ def _chunked_ce(
             per_token = F.cross_entropy(piece_pred, piece_target, reduction="none")
             wrong += int((piece_pred.argmax(dim=-1) != piece_target).sum().item())
             supervised += int(piece_pred.size(0))
-            if weights is None:
-                acc = acc + per_token.sum()
-                denom = denom + per_token.numel()
-            else:
-                piece_weight = weights[start:start + chunk]
-                acc = acc + (per_token * piece_weight).sum()
-                denom = denom + piece_weight.sum()
+            acc = acc + per_token.sum()
+            denom = denom + per_token.numel()
             plain = plain + per_token.sum()
             per_pieces.append(per_token.detach())
     if tail_pred is not None and tail_target is not None:
         tail_ce = F.cross_entropy(tail_pred, tail_target, reduction="none").sum()
-        acc = acc + tail_ce * tail_weight
-        denom = denom + tail_weight
+        acc = acc + tail_ce
+        denom = denom + 1.0
         plain = plain + tail_ce
         wrong += int((tail_pred.argmax(dim=-1) != tail_target).sum().item())
         supervised += int(tail_pred.size(0))
@@ -648,22 +619,18 @@ def _train_step(
             logits, cache = out
         else:
             logits, cache = out, None
-        pred = target = weights = None
+        pred = target = None
         if has_main:
             pred, target = _masked_loss_slices(logits, tokens_gpu, target_mask)
-            if pred is not None:
-                weights = _token_loss_weights(target)
         tail_pred = None
         tail_target = None
-        tail_weight = 1.0
         if tail_token is not None:
             tail_pred = logits[-1:]
             tail_target = torch.tensor([tail_token], device=device, dtype=torch.long)
-            tail_weight = SPECIAL_TOKEN_LOSS_WEIGHT if tail_token in _SPECIAL_LOSS_IDS else 1.0
         if pred is None and tail_pred is None:
             return None, cache, 0, 0
         ce_loss, ce_plain, per_token_ce, wrong_tokens, supervised_tokens = _chunked_ce(
-            pred, target, weights, tail_pred=tail_pred, tail_target=tail_target, tail_weight=tail_weight
+            pred, target, tail_pred=tail_pred, tail_target=tail_target
         )
 
     entropy_value = 0.0
