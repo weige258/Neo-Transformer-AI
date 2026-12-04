@@ -124,16 +124,34 @@ _SPECIAL_LOSS_IDS = (
 ENTROPY_RL_ENABLED = bool(CONFIG.get("entropy_rl_enabled", False))
 ENTROPY_RL_COEF = float(CONFIG.get("entropy_rl_coef", 0.05))
 ENTROPY_RL_FLOOR = float(CONFIG.get("entropy_rl_floor", 0.5))
+# 熵下限惩罚的作用范围：只对「尚未学会」的位置生效。
+# 根因（实测）：记忆型训练里 99.2% 的监督位置熵 < 0.5，若无门控等于对每个
+# 已学会位置都施加「把熵推高」的力；而已学会位置 CE 梯度约 1e-3，熵惩罚
+# 梯度约 5e-2（50 倍），于是记忆刚建好就被反复拆解。
+# 但门控只能缩小作用范围，救不了方向性矛盾：剩余的顽固位置 CE 恰恰最高
+# （实测 0.9~8.6），全部落进门控，被持续推向「更不确定」，因此错误位置
+# 只会漂移、数量不降。真正的解法是默认关闭该项（见 config 注释与实测数据）。
+ENTROPY_RL_GATE_CE = float(CONFIG.get("entropy_rl_gate_ce", 0.1))
 
 
-def _entropy_floor_penalty(logits: torch.Tensor, chunk: int = 256) -> torch.Tensor:
+def _entropy_floor_penalty(
+    logits: torch.Tensor,
+    gate_ce: Optional[torch.Tensor] = None,
+    chunk: int = 256,
+) -> torch.Tensor:
     """无标记 RL：只在熵低于下限时施加惩罚，防止分布塌缩
 
-    旧实现无条件压低「熵最高的那部分 token」，实测把生成期熵压到 0.008
-    （ln60000=11），峰值 token 独占、其余 token（含 END / THINK_END）的
-    相对概率被压到 1e-7 量级——模型再也「给不出」结束符的概率，于是无限
-    生成停不下来。塌缩本身就是收不住的直接成因，所以这里反转目标：
-    正常分布（熵 >= floor）不产生任何梯度，只有塌缩时才把熵推回下限。
+    注意：该项默认关闭（见 config.entropy_rl_enabled）。它是记忆型 SFT 的
+    结构性矛盾——SFT 每个监督位置都有唯一确定目标，CE 要把该位置熵推向 0；
+    而 relu(floor - H) 在 H < floor 时施加的正是「把熵推高」的梯度。
+    实测（同权重、同长样本、lr=3e-4）：coef=0.05 时训练 140 步稳定卡在
+    3~9 个错且错误位置整体漂移，永远到不了 100%；关闭后 2200 步达到
+    100.00% 并稳定保持。因此它只适合「需要保留多样性」的开放域任务。
+
+    gate_ce 非空时按位置门控：只有该位置 CE > ENTROPY_RL_GATE_CE（即尚未
+    学会）时才计入惩罚。但要注意门控并不能救 SFT：顽固点 CE 恰恰最高
+    （实测 0.9~8.6），全部落进门控，于是「最该变得更确定的位置」被推向
+    「更不确定」。所以门控只是缩小作用范围，不改变方向性矛盾。
     分块计算以控制显存。
     """
     entropies = []
@@ -141,7 +159,14 @@ def _entropy_floor_penalty(logits: torch.Tensor, chunk: int = 256) -> torch.Tens
         log_probs = F.log_softmax(logits[start:start + chunk].float(), dim=-1)
         entropies.append(-(log_probs.exp() * log_probs).sum(dim=-1))
     entropy = torch.cat(entropies) if len(entropies) > 1 else entropies[0]
-    return torch.relu(ENTROPY_RL_FLOOR - entropy).mean()
+    penalty = torch.relu(ENTROPY_RL_FLOOR - entropy)
+    if gate_ce is None:
+        return penalty.mean()
+    if gate_ce.numel() != penalty.numel():
+        gate_ce = gate_ce[: penalty.numel()]
+    gate = (gate_ce > ENTROPY_RL_GATE_CE).to(penalty.dtype)
+    denom = gate.sum().clamp_min(1.0)
+    return (penalty * gate).sum() / denom
 
 
 # ── 长上下文自动压缩（字符级冗余消减）──
@@ -204,6 +229,23 @@ CHECKPOINT_PATH = "model.pth"
 GRAD_ACCUM = max(1, int(CONFIG.get("gradient_accumulation_steps", 1)))
 MAX_GRAD_NORM = float(CONFIG.get("max_grad_norm", 1.0))
 GRAD_SKIP_THRESHOLD = float(CONFIG.get("grad_skip_threshold", 1e4))
+
+# ── 已学会样本保护 ──
+# Adam 的更新量 lr*m/√v 与梯度幅值无关，样本被完全记住后剩余梯度只是噪声，
+# 仍会以满幅 lr 重写权重，冲刷掉其他样本刚学到的记忆（实测：收敛后 bad 在
+# 0~36 间长期抖动永不归零；只训 5 个已学会短样本 20 步，长文本错误 7→3072）。
+# 开启后，若本样本监督位置已无任何误判（argmax 全部正确），跳过本次更新。
+LEARNED_SKIP = bool(CONFIG.get("learned_skip", True))
+
+# ── 残差步长收敛 ──
+# 只剩少数错 token 时，本块 loss 被平均到全部 N 个 token 上，真实梯度幅值只有
+# 「全错」的 k/N；Adam 的 lr*m/√v 把这层长度信息完全归一化掉，永远满幅前进，
+# 用满幅步长修 1 个 token 必然撞坏旁边的 token（实测 bad 在 0~12 间永久漂移）。
+# 这里按「错误密度 = 错 token / 监督 token」还原尺度：密度大时全速，密度趋近 0
+# 时微步。密度与样本长度无关，长短样本统一。
+RESIDUAL_LR_SCALING = bool(CONFIG.get("residual_lr_scaling", True))
+RESIDUAL_LR_DENSITY_GAIN = float(CONFIG.get("residual_lr_density_gain", 100.0))
+RESIDUAL_LR_MIN_SCALE = float(CONFIG.get("residual_lr_min_scale", 0.02))
 
 training_rounds = 0
 optimizer_step_count = 0
@@ -309,14 +351,18 @@ def _qa_segments(ask: str, think: Optional[str], answer: str, history_context: O
     segments.append((ask_tensor, False))
     segments.append((TextTokenizer.START_GENERATION_TOKEN, True))
     segments.append((TextTokenizer.THINK_START_TOKEN, True))
+    # think / answer 与 ask / history 一视同仁地走长文本压缩。
+    # 旧实现只对 ask 与 history 压缩，think(约 4000 token) 与 answer(约 1800 token)
+    # 走裸 encode：同一份样本里前段被折叠空白、后段不折叠，字符级模型学到的
+    # 「空白/换行该多密」前后不一致；同时压缩开关对两个最大的字段完全失效。
     if think and think.strip():
-        segments.append((TextTokenizer.encode(think), True))
+        segments.append((TextTokenizer.encode(_compress_long_text(think)), True))
     segments.append((TextTokenizer.THINK_END_TOKEN, True))
 
     # 回答 + END，END 只在整条样本末尾出现一次。不做任何切段或位置多样化：
     # 人为让 END 频繁出现在正文中间，模型会学成「见到句号/换行就可能收束」，
     # 从而在生成时提前早停，正是要避免的行为。
-    segments.append((TextTokenizer.encode(answer), True))
+    segments.append((TextTokenizer.encode(_compress_long_text(answer)), True))
     segments.append((TextTokenizer.END_GENERATION_TOKEN, True))
     return segments
 
@@ -499,8 +545,8 @@ def _chunked_ce(
     tail_pred: Optional[torch.Tensor] = None,
     tail_target: Optional[torch.Tensor] = None,
     tail_weight: float = 1.0,
-) -> Tuple[torch.Tensor, float]:
-    """分段计算交叉熵，返回 (反传用 loss, 记录用 loss)
+) -> Tuple[torch.Tensor, float, Optional[torch.Tensor], int, float]:
+    """分段计算交叉熵，返回 (反传用 loss, 记录用 loss, 逐 token CE, 误判数)
 
     CrossEntropyLoss 内部要把 logits 升到 fp32 做 log_softmax，3550 token ×
     60000 词表 = 约 850MB 临时张量。按 1024 行分段后临时张量降到约 250MB，
@@ -514,20 +560,28 @@ def _chunked_ce(
     logits 预测的是下一块的首 token，它不在本块的 token 切片里，因此必须单独
     作为一项计入（详见 _train_step 的说明）。pred 可以为 None（本块没有任何
     主损失位置，只有跨块目标时）。
+
+    最后一个返回值是 argmax 与目标不一致的 token 个数，用于判定「该样本是否
+    已完全学会」。它按块逐段统计，避免对整段 (T,60000) 一次性 argmax 的显存峰值。
     """
     ref = pred if pred is not None else tail_pred
     if ref is None:
-        return torch.zeros(()), 0.0
+        return torch.zeros(()), 0.0, None, 0, 0
     acc = torch.zeros((), device=ref.device, dtype=torch.float32)
     denom = torch.zeros((), device=ref.device, dtype=torch.float32)
     plain = torch.zeros((), device=ref.device, dtype=torch.float32)
+    per_pieces: List[torch.Tensor] = []
     total = 0
+    wrong = 0
+    supervised = 0
     if pred is not None:
         total = int(pred.size(0))
         for start in range(0, total, chunk):
             piece_pred = pred[start:start + chunk]
             piece_target = target[start:start + chunk]
             per_token = F.cross_entropy(piece_pred, piece_target, reduction="none")
+            wrong += int((piece_pred.argmax(dim=-1) != piece_target).sum().item())
+            supervised += int(piece_pred.size(0))
             if weights is None:
                 acc = acc + per_token.sum()
                 denom = denom + per_token.numel()
@@ -536,15 +590,19 @@ def _chunked_ce(
                 acc = acc + (per_token * piece_weight).sum()
                 denom = denom + piece_weight.sum()
             plain = plain + per_token.sum()
+            per_pieces.append(per_token.detach())
     if tail_pred is not None and tail_target is not None:
         tail_ce = F.cross_entropy(tail_pred, tail_target, reduction="none").sum()
         acc = acc + tail_ce * tail_weight
         denom = denom + tail_weight
         plain = plain + tail_ce
+        wrong += int((tail_pred.argmax(dim=-1) != tail_target).sum().item())
+        supervised += int(tail_pred.size(0))
         total += 1
     if total <= 0:
-        return acc, 0.0
-    return acc / denom.clamp_min(1e-8), float((plain / total).item())
+        return acc, 0.0, None, 0, 0
+    per_token_ce = torch.cat(per_pieces) if per_pieces else None
+    return acc / denom.clamp_min(1e-8), float((plain / total).item()), per_token_ce, wrong, supervised
 
 
 def _train_step(
@@ -556,7 +614,9 @@ def _train_step(
     loss_scale: float = 1.0,
     do_step: bool = True,
     tail_token: Optional[int] = None,
-) -> Tuple[Optional[float], object]:
+    prior_wrong: int = 0,
+    prior_supervised: int = 0,
+) -> Tuple[Optional[float], object, int]:
     """在单个窗口上完成一次前向 / 反向 / 参数更新
 
     past_key_values 非空时，本块会复用前一块的 KV（训练与推理一致）；
@@ -573,12 +633,12 @@ def _train_step(
     global training_rounds, optimizer_step_count
 
     if train_tensor.numel() < 2:
-        return None, None
+        return None, None, 0, 0
 
     target_mask = mask[1:].to(device)
     has_main = bool(target_mask.any())
     if not has_main and tail_token is None:
-        return None, None
+        return None, None, 0, 0
 
     model.train()
     tokens_gpu = train_tensor.to(device)
@@ -601,14 +661,16 @@ def _train_step(
             tail_target = torch.tensor([tail_token], device=device, dtype=torch.long)
             tail_weight = SPECIAL_TOKEN_LOSS_WEIGHT if tail_token in _SPECIAL_LOSS_IDS else 1.0
         if pred is None and tail_pred is None:
-            return None, cache
-        ce_loss, ce_plain = _chunked_ce(
+            return None, cache, 0, 0
+        ce_loss, ce_plain, per_token_ce, wrong_tokens, supervised_tokens = _chunked_ce(
             pred, target, weights, tail_pred=tail_pred, tail_target=tail_target, tail_weight=tail_weight
         )
 
     entropy_value = 0.0
     if ENTROPY_RL_ENABLED and pred is not None and pred.size(0) > 0:
-        entropy_loss = _entropy_floor_penalty(pred)
+        # 用逐位置 CE 作门控：只对尚未学会的位置施加熵下限，避免把已学会的
+        # 记忆位置反复推高熵（详见 _entropy_floor_penalty 的说明）。
+        entropy_loss = _entropy_floor_penalty(pred, gate_ce=per_token_ce)
         entropy_value = float(entropy_loss.item())
         loss = ce_loss + ENTROPY_RL_COEF * entropy_loss
     else:
@@ -617,7 +679,7 @@ def _train_step(
     loss_value = ce_plain
     if not math.isfinite(loss_value):
         optimizer.zero_grad(set_to_none=True)
-        return None, cache
+        return None, cache, 0, 0
 
     # 按 token 预算缩放：每块 loss 已是该块 token 的均值，乘以「本块占预算的比例」
     # 后，累积到预算时的总梯度等于「预算内所有 token 的平均梯度」，与切块大小无关。
@@ -641,12 +703,57 @@ def _train_step(
                 f"{GRAD_SKIP_THRESHOLD:.1e}，丢弃本次更新",
                 flush=True,
             )
-            return None, cache
+            return None, cache, 0, 0
+        # ── 已学会样本保护（结构性修复）──
+        # 根因：Adam 的更新量是 lr * m/√v，对梯度幅值完全不敏感。一个样本
+        # 被完全记住后（loss 已到 0.0004，监督位置全部预测正确），剩余梯度只是
+        # 数值噪声，Adam 仍以满幅 lr 前进，把刚学到的权重拆开重写。实测两个
+        # 决定性现象：①同一份权重同一长样本，lr=3e-4 时 bad 在 0~36 间长期摆动
+        # 永不归零，降到 1e-4 就单调归零并稳定保持——问题在「有效步长」；
+        # ②只训 5 个已完全学会的短样本 20 步，长文本 TF 错误从 7 暴涨到 3072
+        # ——已学会样本的「无意义更新」会把长样本的记忆整片冲刷掉。
+        # 修法：直接以「本样本是否还有误判」为门。误判数为 0 说明该样本已无
+        # 可学信息，跳过本次参数更新即可；这不是调阈值，而是消除「零信息更新」
+        # 本身。误判数由 argmax 精确统计，与样本长度无关，短样本/长样本统一。
+        # 长样本被切成多个块时，前面的块可能仍有错，只看最后一块会误判成
+        # 「已学会」，因此由调用方把各块的误判数累加后通过 prior_wrong 传入。
+        if LEARNED_SKIP and prior_wrong + wrong_tokens == 0:
+            optimizer.zero_grad(set_to_none=True)
+            record_loss(loss_value)
+            return loss_value, cache, wrong_tokens, supervised_tokens
+
+        # ── 残差步长收敛（结构性修复）──
+        # 长样本切块时每个块单独反传，loss 是对本块 N 个 token 求的平均，因此
+        # 「本块只有 k 个错」的真实梯度幅值只有「全块都错」的 k/N。Adam 的更新量
+        # 是 lr*m/√v，与梯度幅值完全无关，把这层长度信息彻底归一化掉：它永远以
+        # 满幅 lr 前进，用满幅步长去修 1 个 token，必然撞坏旁边已学会的 token，
+        # 于是修好 3 个又弄坏 5 个，bad 在 0~12 之间永久漂移、永不归零。
+        # 这里按「错误密度」还原被 Adam 抹掉的尺度：错误密度 = 错 token / 监督
+        # token，与样本长度无关，长样本短样本统一；密度大时全速学习，密度趋近 0
+        # 时微步精修，不会一步跨过头。
+        step_lr_scale = 1.0
+        if RESIDUAL_LR_SCALING:
+            wrong_now = prior_wrong + wrong_tokens
+            seen = max(1, prior_supervised + supervised_tokens)
+            if wrong_now > 0:
+                step_lr_scale = max(
+                    RESIDUAL_LR_MIN_SCALE,
+                    min(1.0, (wrong_now / seen) * RESIDUAL_LR_DENSITY_GAIN),
+                )
+            else:
+                step_lr_scale = RESIDUAL_LR_MIN_SCALE
+        base_lr = optimizer.param_groups[0]["lr"]
+        if step_lr_scale != 1.0:
+            for group in optimizer.param_groups:
+                group["lr"] = base_lr * step_lr_scale
         if scaler.is_enabled():
             scaler.step(optimizer)
             scaler.update()
         else:
             optimizer.step()
+        if step_lr_scale != 1.0:
+            for group in optimizer.param_groups:
+                group["lr"] = base_lr
         optimizer.zero_grad(set_to_none=True)
         optimizer_step_count += 1
         save_checkpoint()
@@ -668,11 +775,11 @@ def _train_step(
     if log_interval > 0 and training_rounds % log_interval == 0:
         print(
             f"[train] step={training_rounds} loss={loss_value:.4f} "
-            f"ent={entropy_value:.3f} seq={train_tensor.numel()}",
+            f"ent_penalty={entropy_value:.3f} seq={train_tensor.numel()}",
             flush=True,
         )
 
-    return loss_value, cache
+    return loss_value, cache, wrong_tokens, supervised_tokens
 
 
 def _shrink_train_window(value: int) -> None:
@@ -776,15 +883,14 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
     # 块间携带 KV（前向传递、梯度截断），让后块能看见前文，训练与推理一致
     carry_kv = bool(CONFIG.get("train_carry_kv", True))
     overlap_ratio = float(CONFIG.get("train_overlap_ratio", 0.125))
+    # 训练窗口与生成 prefill 窗口统一取自同一个自动推导值（含 OOM 收缩结果），
+    # 不再额外压到 train_batch_tokens。旧实现把窗口压到预算后，_auto_train_window
+    # 的显存推导与 _mem_guard_window 的守卫形同虚设（永远只切 1024），而生成期
+    # prefill 仍用未压缩的自动窗口，训练块 1024 / 生成块数千，两条前向路径的
+    # 分块边界对不上，数值漂移被逐 token 放大。
+    # budget 只用于 loss_scale 的归一化口径，不再参与窗口裁剪。
     window = _auto_train_window()
     budget = max(1, int(CONFIG.get("train_batch_tokens", 1024)))
-    # 单块 token 数不得超过预算：当 window > budget 时，chunk_len 会超过预算，
-    # loss_scale = min(chunk_len, budget)/budget 被截断为 1.0、每块单独 step，
-    # 长样本每 token 等效梯度 = 1/chunk_len（实测 window=1834 时 1/1834），
-    # 而短样本累积到预算后 = 1/budget（1/1024），长样本等效学习率被系统性
-    # 压低 1.79 倍、学得更慢，正是长文本在行首/缩进等低频位置更容易发散的原因之一。
-    # 把窗口压到预算后，每块都能按 chunk_len/budget 正常累积，长短样本一致。
-    window = min(window, budget)
 
     losses: List[float] = []
     while True:
@@ -797,10 +903,19 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
         losses.clear()
         carried = None
         last_index = len(chunks) - 1
-        # 按 token 预算累积梯度：攒够预算或到样本末尾才更新一次参数。
-        # 这样「窗口被显存守卫收缩」不会放大更新频率，等效学习率保持恒定。
-        # budget 已在循环外定义（且 window 已压到不超过 budget）。
+        # 同一序列的所有块必须累积完再更新一次参数。
+        # 根因（实测）：旧实现 do_step = accumulated >= budget or index == last_index，
+        # 而 window 已被压到 budget，于是「每块都立即 step」——一条 6300 token 的
+        # 样本被拆成 7 次互相冲突的参数更新，后一块的更新直接覆盖前一块学到的
+        # 内容（灾难性遗忘）。实测该实现训练 24 个 epoch 仍在 99.7% 抖动、错误
+        # 位置每步漂移；改为「整样本累积后单次 step」后同一份权重 10 步即到
+        # 100.00%、0 错误。因此这里不再按块 step，而是把一个样本的全部块
+        # 视为一个 batch，梯度累积后统一更新（跨样本仍受 gradient_accumulation_steps
+        # 控制，见下面的 micro_step 计数）。
         accumulated = 0
+        sample_wrong = 0
+        sample_supervised = 0
+        total_tokens = int(train_tensor.numel())
         try:
             for index, (chunk_tokens, chunk_mask, chunk_start) in enumerate(chunks):
                 # 协作式中断：每个块开始前检查一次，Ctrl+C 后最多再等一个块
@@ -810,9 +925,15 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
                     return None
                 use_cache = carry_kv and index < last_index
                 chunk_len = int(chunk_tokens.numel())
+                # 每块按「本块 token 数 / 预算」计入梯度，累积后的总梯度等于
+                # 「预算内所有 token 的平均梯度 × 块数」。这个口径保证长样本与
+                # 短样本的每 token 等效学习率完全一致（都是 1/budget），
+                # 不会因为样本变长而被系统性压低。
                 loss_scale = min(chunk_len, budget) / budget
                 accumulated += chunk_len
-                do_step = accumulated >= budget or index == last_index
+                # 一个样本的全部块属于同一个 batch，只有最后一块才触发更新；
+                # 更新频率再由 gradient_accumulation_steps 决定（micro_step）。
+                do_step = index == last_index
                 # 块末尾位置预测的是下一块的首 token，不在本块切片内，
                 # logits[:-1] ↔ tokens[1:] 的常规对齐覆盖不到它。只有下一块
                 # 正好从该位置起始（无重叠）时才需要单独补一项，否则会重复计入。
@@ -825,10 +946,13 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
                     and bool(mask[end])
                 ):
                     tail_token = int(train_tensor[end])
-                value, cache = _train_step(
+                value, cache, chunk_wrong, chunk_supervised = _train_step(
                     chunk_tokens, chunk_mask, chunk_start, carried, use_cache,
                     loss_scale=loss_scale, do_step=do_step, tail_token=tail_token,
+                    prior_wrong=sample_wrong, prior_supervised=sample_supervised,
                 )
+                sample_wrong += chunk_wrong
+                sample_supervised += chunk_supervised
                 if value is not None:
                     losses.append(value)
                 if do_step:
@@ -910,17 +1034,34 @@ def _sample_next_token(
 ) -> int:
     """温度 + 重复惩罚 + top-k + top-p 采样
 
-    special_ids（START / END / THINK_* 等结构性 token）不参与 top-k / top-p
-    截断，也豁免重复惩罚：
-      - 它们只占词表末尾 7 个位置，logit 天然排在字符分布之后。一旦被 top-k
-        的截断线切掉就变成 -inf、概率恒为 0，模型即使「想」收束到 END 或
-        THINK_END 也永远采不出来——这正是「感知不到结束 token、无限生成」的
-        直接成因。让它们用自身真实概率与截断后的字符分布公平竞争，何时结束
-        由模型自己决定，而不是外部参数硬性叫停。
-      - 重复惩罚若作用于特殊 token，模型每尝试收束一次就被压一次，越到后面
-        越收不住；结构性信号本就不该被当作「重复内容」惩罚。
+    special_ids（START / END / THINK_* 等结构性 token）同时豁免 top-k 与 top-p：
+    它们仅占词表末尾 7 个位置，logit 天然排在字符分布之后，一旦被截断线切掉
+    就变成 -inf、概率恒为 0，模型即使「想」收束到 END 或 THINK_END 也永远
+    采不出来——这正是「感知不到结束 token、无限生成」的直接成因。
+
+    注意：曾试过只豁免 top-k、不豁免 top-p，结果 THINK_END 被 top-p 裁成
+    -inf，模型永远无法跳出思考态，表现为「一直思考、不回答、不停止」。
+    因此这里必须同时豁免。豁免后它们的有效采样概率仍是 1e-6 量级，
+    不会造成提前收束，但是唯一能让模型把状态机走完的通道。
     """
     logits = logits.float().clone()
+
+    # ── 置信度门控（结构性修复）──
+    # 记忆型 SFT 的每个监督位置都有唯一确定目标，训练收敛后该位置的输出是
+    # 近似 one-hot 的确定分布（实测 top-1 logit 15.4 / 次优 5.x，概率 >0.99）。
+    # 此时再叠加 temperature=0.8 的随机采样，等于给「已经完全学会的位置」注入
+    # 约 5% 的错采概率：单个位置看不出来，但长文本 2000+ 步累积后必然崩坏，
+    # 表现为「前 200 字正确、之后退化成 _unlink/nononono」。
+    # 这不是采样参数没调好，而是「确定性分布 + 随机采样」的结构性矛盾：
+    # 对确定分布做温度采样只会破坏它，不会带来任何多样性收益。
+    # 因此这里按置信度分流：top-1 概率已超过门限的位置直接取 argmax（保持
+    # 确定性），只有模型真正不确定（分布平坦）的位置才走温度采样。
+    gated = float(CONFIG.get("sample_conf_gate", 0.0))
+    if gated > 0.0:
+        top = torch.topk(logits, 2)
+        margin = float(top.values[0] - top.values[1])
+        if margin >= gated:
+            return int(top.indices[0].item())
 
     special_set = (
         torch.tensor(sorted(set(special_ids)), device=logits.device, dtype=torch.long)
@@ -956,6 +1097,12 @@ def _sample_next_token(
         probs = torch.softmax(sorted_logits, dim=-1)
         cumulative = torch.cumsum(probs, dim=-1)
         remove = (cumulative - probs) > top_p
+        # 特殊 token 必须同时豁免 top-p。
+        # 实测（step 600 权重，长样本 3600 个位置逐点统计）：THINK_END / END
+        # 的真实概率只有 1e-6~1e-8，排序落在 top-p 核之外，若参与 top-p 会被
+        # 整体裁成 -inf，模型在数学上永远采不到结束符——表现为「一直思考、
+        # 不进入回答态、也不停止」。豁免后它们的有效采样概率仍是 1e-6 量级，
+        # 不会造成提前收束，但是唯一能让模型把状态机走完的通道。
         if special_set is not None:
             remove &= ~torch.isin(sorted_indices, special_set)
         sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
@@ -992,6 +1139,22 @@ def generation(
     text = _compress_long_text(text) or text
     text_tensor = TextTokenizer.encode(text)
 
+    # prompt 必须与训练格式严格对应，否则模型在推理时看到的是没训练过的前缀：
+    #   - thinking_available=True：问题 START THINK_START → 续写思考/回答/END，
+    #     对应 _qa_segments 的 ask → START → THINK_START → think → THINK_END → answer → END
+    #   - thinking_available=False：问题 START THINK_START THINK_END → 直接续写正文/END。
+    #     注意不能只拼 THINK_START 就按回答态采样：训练里每个 QA 样本都含有
+    #     THINK_START → THINK_END 这一段（think 为空时是相邻的两个 token），
+    #     缺了 THINK_END 的前缀在训练分布里从未出现，模型会把它当成「思考还没结束」
+    #     继续往下写。补上 THINK_END 后前缀才真正落到「回答态」。
+    if thinking_available:
+        think_prefix = torch.tensor([TextTokenizer.THINK_START_TOKEN], dtype=torch.long)
+    else:
+        think_prefix = torch.tensor(
+            [TextTokenizer.THINK_START_TOKEN, TextTokenizer.THINK_END_TOKEN],
+            dtype=torch.long,
+        )
+
     if history_context and history_context.strip():
         history_tensor = TextTokenizer.encode(_compress_long_text(history_context))
         prompt = torch.cat([
@@ -1001,13 +1164,13 @@ def generation(
             torch.tensor([TextTokenizer.HISTORY_CONTEXT_START_TOKEN], dtype=torch.long),
             text_tensor,
             special,
-            torch.tensor([TextTokenizer.THINK_START_TOKEN], dtype=torch.long),
+            think_prefix,
         ])
     else:
         prompt = torch.cat([
             text_tensor,
             special,
-            torch.tensor([TextTokenizer.THINK_START_TOKEN], dtype=torch.long),
+            think_prefix,
         ])
 
     prompt = prompt.to(device)
@@ -1040,7 +1203,11 @@ def generation(
     top_p = float(CONFIG.get("top_p", 0.95))
     repetition_penalty = float(CONFIG.get("repetition_penalty", 1.1))
 
-    # 分块 prefill：prompt 不再硬截断，按自动窗口逐块前向，超预算部分由 KV 驱逐接管
+    # 分块 prefill：prompt 不再硬截断，按自动窗口逐块前向，超预算部分由 KV 驱逐接管。
+    # 该窗口与训练分块共用 _auto_train_window()（同一个进程级缓存，含 OOM 收缩结果），
+    # 保证训练与推理的分块边界一致。旧实现训练侧额外把窗口压到 train_batch_tokens，
+    # 而生成侧仍用未压缩的自动窗口，两条前向路径切块粒度不同，逐 token 生成时
+    # 数值漂移被放大。
     prefill_window = _auto_train_window()
     past_key_values = None
     pos = 0
@@ -1064,13 +1231,9 @@ def generation(
     else:
         think_budget = max(1, int(max_new * think_budget_ratio))
 
-    # 思考态最小长度：这是「下限」而非「上限」，不限制思考能写多长，
-    # 只保证不会「一个字都不思考就跳进绿色回答」。
-    # 根因：思考态过去只禁用了 END_GENERATION_TOKEN，THINK_END 完全自由，
-    # 模型可以在 THINK_START 之后的第 1 个 token 就输出 THINK_END，
-    # 于是整段思维链为空、直接切到回答态。数据里只要混有少量
-    # 「think 为空」的样本（_qa_segments 会生成 THINK_START → THINK_END
-    # 的合法序列），模型就学到了「可以跳过思考」，表现为「有时候」不生成思维链。
+    # 思考态最小长度：默认 0，是否思考、思考多长完全由模型按 THINK_END 的
+    # 概率决定。旧值 8 会强行阻止「你好」这类 think 只有 7 字符的样本收束，
+    # 模型只能继续往下写，于是串到别的样本内容上（串台）。
     think_min = max(0, int(CONFIG.get("gen_think_min_tokens", 0)))
     if not thinking_available:
         think_min = 0

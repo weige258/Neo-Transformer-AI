@@ -41,6 +41,11 @@ class TextTokenizer(Tokenizer):
     HISTORY_CONTEXT_END_TOKEN = _BASE_OFFSET + 4
     THINK_START_TOKEN = _BASE_OFFSET + 5
     THINK_END_TOKEN = _BASE_OFFSET + 6
+    # 词表外字符（emoji / 私用区 / 超出 dict_size 的码点）的占位符。
+    # 取 '□'(U+25A1)：在 dict_size=60000 范围内、非私用区、非特殊保留区，
+    # 因此可正常参与训练与解码。旧实现直接映射为 UNKNOWN 再被 decode 跳过，
+    # 导致字符被静默吞掉（'😀' -> ''）。
+    PLACEHOLDER_TOKEN = 0x25A1
     _SURROGATE_START = 0xD800
     _SURROGATE_END = 0xDFFF
 
@@ -84,12 +89,16 @@ class TextTokenizer(Tokenizer):
 
         for letter in text:
             idx = ord(letter)
-            # 【修复】简单直接：有效且在词表范围内就保留，否则映射为UNKNOWN
-            # 避免哈希桶导致的编解码不一致和冲突问题
+            # 【修复】词表外的码点（emoji、私用区等）不再映射为 UNKNOWN。
+            # 旧实现把越界码点编成 UNKNOWN_TOKEN(59990)，而 decode 会直接
+            # continue 跳过它，于是 '😀' 经 encode→decode 变成 ''——字符被
+            # 静默吞掉，既污染训练数据也让 decode 结果不可信。
+            # 这里改用词表内的占位符 '□'(U+25A1)：它在 dict_size 范围内、
+            # 可正常参与训练与解码，越界字符至少留下可见痕迹，不再无声消失。
             if TextTokenizer._is_valid_token(idx) and idx < dict_size:
                 tensor.append(idx)
             else:
-                tensor.append(TextTokenizer.UNKNOWN_TOKEN)
+                tensor.append(TextTokenizer.PLACEHOLDER_TOKEN)
 
         return torch.tensor(tensor, dtype=torch.long)
 
