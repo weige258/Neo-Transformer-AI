@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import unicodedata
+from collections import deque
 from typing import List, Optional, Tuple
 
 import torch
@@ -205,6 +206,72 @@ def _is_degenerate_repeat(ids: List[int]) -> bool:
         if count >= max_repeats:
             return True
     return False
+
+
+# 结构性 token：不参与「内容盆地」统计（它们不是正文，混进去会污染 TTR）
+_NON_CONTENT_IDS = (
+    TextTokenizer.END_GENERATION_TOKEN,
+    TextTokenizer.THINK_END_TOKEN,
+    TextTokenizer.THINK_START_TOKEN,
+    TextTokenizer.START_GENERATION_TOKEN,
+    TextTokenizer.UNKNOWN_TOKEN,
+    TextTokenizer.HISTORY_CONTEXT_START_TOKEN,
+    TextTokenizer.HISTORY_CONTEXT_END_TOKEN,
+)
+
+
+class _LoopGuard:
+    """封闭词表盆地检测：检测「不再产生新东西」，而不是检测循环周期
+
+    n-gram 只能识别精确周期（你你你你），识别不了两类真实退化：
+      1) 带变异的高频词复读：the a of and the a of the of ...
+      2) 训练语料碎片混拼：***:\\n ( iros lea t lrr(( periauf ...
+    这两类在 256 窗口内的类型-符号比（TTR = 去重数 / 总数）会塌到 0.03~0.08，
+    而正常中文技术文本约 0.25~0.50，因此用 TTR 与「多久没出现新 token」两个
+    信号共同判定，比 n-gram 稳得多。
+    """
+
+    __slots__ = ("buf", "step", "last_new", "ttr_thresh", "no_new_thresh", "min_steps")
+
+    def __init__(self, window: int, ttr_thresh: float, no_new_thresh: int, min_steps: int) -> None:
+        self.buf = deque(maxlen=max(2, int(window)))
+        self.step = 0
+        self.last_new = 0
+        self.ttr_thresh = float(ttr_thresh)
+        self.no_new_thresh = int(no_new_thresh)
+        self.min_steps = int(min_steps)
+
+    def push(self, tok_id: int) -> bool:
+        self.step += 1
+        if tok_id not in self.buf:
+            self.last_new = self.step
+        self.buf.append(tok_id)
+        return self.is_stuck()
+
+    def is_stuck(self) -> bool:
+        if self.step < self.min_steps or len(self.buf) < 2:
+            return False
+        if len(set(self.buf)) / len(self.buf) < self.ttr_thresh:
+            return True
+        return (self.step - self.last_new) > self.no_new_thresh
+
+    def reset(self) -> None:
+        self.buf.clear()
+        self.step = 0
+        self.last_new = 0
+
+
+def _length_soft_bias(steps: int, soft_cap: int, hard_cap: int, max_bias: float) -> float:
+    """长度软收束偏置：超过 soft_cap 后线性爬升，到 hard_cap 时达到 max_bias
+
+    只做「随长度递增」的偏置，绝不做固定偏置——固定偏置会让正文前段与
+    思考态直接早停；软偏置在 soft_cap 之前恒为 0，正文前段完全不受影响。
+    """
+    if max_bias <= 0.0 or steps <= soft_cap:
+        return 0.0
+    span = max(1, hard_cap - soft_cap)
+    return max_bias * min(1.0, (steps - soft_cap) / span)
+
 
 # ── 模型与优化器 ──
 model = MainModel().to(device)
@@ -998,6 +1065,7 @@ def _sample_next_token(
     top_p: float,
     repetition_penalty: float,
     special_ids: Tuple[int, ...] = (),
+    conf_gate: Optional[float] = None,
 ) -> int:
     """温度 + 重复惩罚 + top-k + top-p 采样
 
@@ -1023,7 +1091,9 @@ def _sample_next_token(
     # 对确定分布做温度采样只会破坏它，不会带来任何多样性收益。
     # 因此这里按置信度分流：top-1 概率已超过门限的位置直接取 argmax（保持
     # 确定性），只有模型真正不确定（分布平坦）的位置才走温度采样。
-    gated = float(CONFIG.get("sample_conf_gate", 0.0))
+    # conf_gate 显式传入时覆盖配置：逃逸态必须关掉门控（置 0），
+    # 否则塌缩后的高置信 argmax 会把模型锁死在盆地里，升温也跳不出去。
+    gated = float(CONFIG.get("sample_conf_gate", 0.0)) if conf_gate is None else float(conf_gate)
     if gated > 0.0:
         top = torch.topk(logits, 2)
         margin = float(top.values[0] - top.values[1])
@@ -1210,35 +1280,95 @@ def generation(
     think_steps = 0
     answer_steps = 0
     step = 0
+
+    # ── 解码侧防退化状态 ──
+    loop_guard: Optional[_LoopGuard] = None
+    if bool(CONFIG.get("gen_loop_guard_enabled", True)):
+        loop_guard = _LoopGuard(
+            window=int(CONFIG.get("gen_loop_window", 256)),
+            ttr_thresh=float(CONFIG.get("gen_loop_ttr_thresh", 0.10)),
+            no_new_thresh=int(CONFIG.get("gen_loop_no_new_thresh", 80)),
+            min_steps=int(CONFIG.get("gen_loop_min_steps", 128)),
+        )
+    stuck_streak = 0
+    force_after = max(1, int(CONFIG.get("gen_loop_force_after", 40)))
+    escape_temp = float(CONFIG.get("gen_loop_escape_temp", 1.4))
+    escape_top_p = float(CONFIG.get("gen_loop_escape_top_p", 0.98))
+    forced_token: Optional[int] = None
+
+    len_bias_enabled = bool(CONFIG.get("gen_len_bias_enabled", True))
+    len_bias_max = float(CONFIG.get("gen_len_bias_max", 6.0))
+    think_soft_cap = int(CONFIG.get("gen_think_soft_cap", 512))
+    think_hard_cap = int(CONFIG.get("gen_think_hard_cap", 1024))
+    answer_soft_cap = int(CONFIG.get("gen_answer_soft_cap", 1024))
+    answer_hard_cap = int(CONFIG.get("gen_answer_hard_cap", 2048))
+    answer_min = max(0, int(CONFIG.get("gen_answer_min_tokens", 4)))
+
     while max_new is None or step < max_new:
         # 协作式中断：生成长文本时也能在 token 边界响应 Ctrl+C
         if abort_requested():
             break
         step += 1
-        next_logits = next_logits.clone()
-        next_logits[banned_ids] = float("-inf")
 
-        if thinking_started:
-            next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
-            if think_budget is not None and think_steps >= think_budget:
-                next_id = TextTokenizer.THINK_END_TOKEN
-            else:
-                # 思考态未达到最小长度前禁止收束：否则模型可以零思考直接切回答
-                if think_min > 0 and think_steps < think_min:
-                    next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
-                next_id = _sample_next_token(
-                    next_logits, generated_ids, temperature, top_k, top_p,
-                    repetition_penalty, special_ids,
-                )
-                if _is_degenerate_repeat(generated_ids + [next_id]):
-                    next_id = TextTokenizer.THINK_END_TOKEN
+        # 逃逸态：上一轮判定卡住后，本轮关掉置信度门控并升温，给一次跳出
+        # 盆地的机会。门控在退化解上是「防逃逸」的——它把已塌缩的高置信
+        # argmax 锁死，不关掉的话升温也只会重复同一个 token。
+        escaping = stuck_streak > 0
+        eff_temp = escape_temp if escaping else temperature
+        eff_top_p = escape_top_p if escaping else top_p
+        eff_gate = 0.0 if escaping else None
+
+        if forced_token is not None:
+            # 逃逸失败后的强制收尾：直接给定收束 token，不再采样
+            next_id = forced_token
+            forced_token = None
         else:
-            next_logits[TextTokenizer.THINK_START_TOKEN] = float("-inf")
-            next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
-            next_id = _sample_next_token(
-                next_logits, generated_ids, temperature, top_k, top_p,
-                repetition_penalty, special_ids,
-            )
+            next_logits = next_logits.clone()
+            next_logits[banned_ids] = float("-inf")
+
+            if thinking_started:
+                next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
+                # 长度软偏置：思考越长，THINK_END 的 logit 越自然抬升
+                if len_bias_enabled and think_budget is None:
+                    bias = _length_soft_bias(
+                        think_steps, think_soft_cap, think_hard_cap, len_bias_max
+                    )
+                    if bias > 0.0:
+                        next_logits[TextTokenizer.THINK_END_TOKEN] = (
+                            next_logits[TextTokenizer.THINK_END_TOKEN] + bias
+                        )
+                if think_budget is not None and think_steps >= think_budget:
+                    next_id = TextTokenizer.THINK_END_TOKEN
+                else:
+                    # 思考态未达到最小长度前禁止收束：否则模型可以零思考直接切回答
+                    if think_min > 0 and think_steps < think_min:
+                        next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
+                    next_id = _sample_next_token(
+                        next_logits, generated_ids, eff_temp, top_k, eff_top_p,
+                        repetition_penalty, special_ids, conf_gate=eff_gate,
+                    )
+                    if _is_degenerate_repeat(generated_ids + [next_id]):
+                        next_id = TextTokenizer.THINK_END_TOKEN
+            else:
+                next_logits[TextTokenizer.THINK_START_TOKEN] = float("-inf")
+                next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
+                # 长度软偏置：回答越长，END 的 logit 越自然抬升。
+                # 这里是「随长度递增」的软偏置而非固定偏置，soft_cap 之前
+                # 恒为 0，因此正文前段不会被推向早停。
+                if len_bias_enabled:
+                    bias = _length_soft_bias(
+                        answer_steps, answer_soft_cap, answer_hard_cap, len_bias_max
+                    )
+                    if bias > 0.0:
+                        next_logits[TextTokenizer.END_GENERATION_TOKEN] = (
+                            next_logits[TextTokenizer.END_GENERATION_TOKEN] + bias
+                        )
+                if answer_min > 0 and answer_steps < answer_min:
+                    next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
+                next_id = _sample_next_token(
+                    next_logits, generated_ids, eff_temp, top_k, eff_top_p,
+                    repetition_penalty, special_ids, conf_gate=eff_gate,
+                )
 
         if next_id == TextTokenizer.END_GENERATION_TOKEN:
             break
@@ -1263,10 +1393,37 @@ def generation(
                     answer_steps += 1
                     print(f"{GREEN}{char}{RESET}", end="", flush=True)
 
-        # 重复循环检测只在回答态终止生成；思考态已改为收束到 THINK_END
-        if not thinking_started and _is_degenerate_repeat(generated_ids):
-            print(f"{RESET}\n[early-stop] 检测到重复循环，提前结束生成", flush=True)
-            break
+        # ── 封闭盆地检测 ──
+        # 主信号是 TTR（类型-符号比）+「多久没出现新 token」，它对带变异的
+        # 复读与语料碎片混拼同样有效；n-gram 作为即时附加信号保留，因为它
+        # 能比 TTR 更快认出「你你你你」这类精确周期。
+        # 判定卡住后不立刻掐断，而是进入逃逸态（关门控 + 升温）；连续
+        # force_after 步仍无法逃逸才强制收尾，这样既不会无限生成，也不会
+        # 因为一次抖动就误砍正常长回答。
+        stuck_now = False
+        if next_id not in _NON_CONTENT_IDS:
+            if loop_guard is not None:
+                stuck_now = loop_guard.push(next_id)
+            if not stuck_now and _is_degenerate_repeat(generated_ids):
+                stuck_now = True
+
+        if stuck_now:
+            stuck_streak += 1
+            if stuck_streak > force_after:
+                if thinking_started:
+                    # 思考态无法逃逸：强制收束到 THINK_END，转入回答态
+                    forced_token = TextTokenizer.THINK_END_TOKEN
+                else:
+                    print(
+                        f"{RESET}\n[loop-guard] 封闭盆地持续 {stuck_streak} 步无法逃逸，强制收尾",
+                        flush=True,
+                    )
+                    break
+                stuck_streak = 0
+                if loop_guard is not None:
+                    loop_guard.reset()
+        else:
+            stuck_streak = 0
 
         logits, past_key_values = model(
             torch.tensor([next_id], device=device, dtype=torch.long),

@@ -54,7 +54,13 @@ CONFIG: Dict[str, Any] = {
     # 注意不能把 END 撒到正文中间，那会学成「见到句号就早停」。
 
     # ── 无标记强化学习（熵下限）──
-    # 默认关闭。这是记忆型 SFT 的结构性矛盾，不是调参问题：
+    # 当前已启用（entropy_rl_enabled=True），用于验证「抬高生成熵」能否抑制
+    # 复读式退化（你你你你… / 英文碎片串）。
+    # 重要：下面的实测证据表明，该项在记忆型 SFT 上会拖慢甚至阻断收敛——
+    # 开启后若 loss 长期卡在高位不降、或误判数只在固定区间漂移而不减少，
+    # 应优先回退此项，而不是继续加训练量。
+    #
+    # 这是记忆型 SFT 的结构性矛盾，不是调参问题：
     # SFT 的每个监督位置都有唯一确定目标，CE 要把该位置熵推向 0（确定性复现）；
     # 而 relu(floor - H) 在 H < floor 时施加「把熵推高」的梯度，方向恰好相反。
     #
@@ -72,7 +78,7 @@ CONFIG: Dict[str, Any] = {
     #
     # 另注：fp32 关闭 AMP 训练 1320 步仍是 2~4 个错，证明这与数值精度无关。
     # 若确需在别的任务上启用（如开放域对话需要防塌缩），再单独打开。
-    "entropy_rl_enabled": False,
+    "entropy_rl_enabled": True,
     "entropy_rl_coef": 0.05,       # 熵下限项的权重（仅在 enabled 时生效）
     "entropy_rl_floor": 0.5,       # 熵下限（自然对数）；低于该值才施加惩罚
 
@@ -135,6 +141,39 @@ CONFIG: Dict[str, Any] = {
     # rp=1.20 掉到 34%。真正的死循环交给 gen_repeat_* 的 n-gram 检测兜底。
     "repetition_penalty": 1.0,
     "gen_repetition_window": 64,   # 重复惩罚只看最近 N 个 token；<=0 表示看全部历史
+
+    # ── 解码侧防退化（封闭盆地检测 + 逃逸 + 长度软收束）──
+    # 纯 n-gram 只能识别精确周期（你你你你），对两类真实退化无效：
+    #   1) 带变异的高频词复读：the a of and the a of the of ...
+    #   2) 训练语料碎片混拼：***:\n ( iros lea t lrr(( periauf ...
+    # 这两类在 256 窗口内的 TTR（去重数/总数）会塌到 0.03~0.08，正常中文
+    # 技术文本约 0.25~0.50。因此改用 TTR + 「多久没出现新 token」双信号判定。
+    "gen_loop_guard_enabled": True,
+    "gen_loop_window": 256,        # 统计窗口（token 数）
+    "gen_loop_min_steps": 128,     # 前 N 步不做判定，避免开头误伤
+    "gen_loop_ttr_thresh": 0.10,   # TTR 低于该值即判定为封闭盆地
+    "gen_loop_no_new_thresh": 80,  # 连续多少步没出现新 token 即判定卡住
+    # 检测到卡住后先「加热逃逸」：关掉置信度门控 + 升温，给一次跳出盆地的机会。
+    # 门控在退化解上恰恰是「防逃逸」的（把高置信 argmax 锁死），必须临时关掉。
+    "gen_loop_escape_temp": 1.4,
+    "gen_loop_escape_top_p": 0.98,
+    "gen_loop_force_after": 40,    # 逃逸失败累计多少步后强制收尾
+
+    # 长度软收束：超过 soft_cap 后 END / THINK_END 的 logit 线性爬升到 max_bias。
+    # 注意：只做「随长度递增」的软偏置，绝不做固定偏置——固定偏置会让正文前段
+    # 与思考态直接早停。soft_cap 之前偏置恒为 0，前段完全不受影响。
+    # 实测正文中间位置 END 的 logit gap 中位数约 5.7（p5 约 1.45），因此
+    # max_bias 取 6.0 只会在接近 hard_cap 时才有足够力量翻转，属于兜底而非抢跑。
+    "gen_len_bias_enabled": True,
+    "gen_think_soft_cap": 512,     # 思考态：超过该长度才开始抬升 THINK_END
+    "gen_think_hard_cap": 1024,    # 思考态：到该长度偏置达到满值
+    "gen_answer_soft_cap": 1024,   # 回答态：超过该长度才开始抬升 END
+    "gen_answer_hard_cap": 2048,   # 回答态：到该长度偏置达到满值
+    "gen_len_bias_max": 6.0,       # 最大 logit 偏置
+    # 回答态最小长度：前 N 个字符内禁止 END，避免一开口就收。
+    # 注意思考态最小长度仍为 0（gen_think_min_tokens）——旧值 8 会强制模型
+    # 在未想完时继续写，实测导致串台，已明确回退，这里不重犯。
+    "gen_answer_min_tokens": 4,
 
     # ── 系统 ──
     "device": "cuda",
