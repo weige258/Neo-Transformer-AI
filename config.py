@@ -7,7 +7,7 @@ CONFIG: Dict[str, Any] = {
     "num_heads": 8,
     "num_loops": 4,
     "num_blocks": 4,
-    "dropout": 0.02,                # 注意：该 dropout 在共享块内每轮循环都施加一次，实际强度约为标称值的 num_loops 倍
+    "dropout": 0.0,                 # 记忆型 SFT 先把 dropout 归零：4 blocks × 4 loops 会施加 16 次，0.02 实际累积强度约 28%
     "tie_token_embeddings": True,
     "rope_base": 10000,
     "rope_max_seq_len": 4096,      # RoPE 初始缓存长度（运行时按需自动扩展，非上限）
@@ -17,7 +17,7 @@ CONFIG: Dict[str, Any] = {
     "loop_depth_random_prob": 0.0, # 训练时随机采样循环深度：默认关闭，使训练深度与推理深度一致
     "per_loop_norm": True,         # 每轮独立 RMSNorm（LoopLM 稳定项）
     "context_reinject": True,      # 每轮零初始化重注入原始上下文
-    "kv_share_across_loops": True, # 跨循环复用 K/V（KV 缓存压缩 num_loops 倍）
+    "kv_share_across_loops": False, # 关闭跨循环 KV 复用：共享时只有 loop 0 能更新注意力的 K/V，4 轮里 3 轮复用，逐字背诵依赖的 induction/copy 电路被砍掉 3/4
 
     # ── 长上下文自动压缩（StreamingLLM 式）──
     "kv_cache_budget": 0,          # KV 缓存上限（token 数），0 表示按显存自动推导
@@ -78,7 +78,7 @@ CONFIG: Dict[str, Any] = {
     #
     # 另注：fp32 关闭 AMP 训练 1320 步仍是 2~4 个错，证明这与数值精度无关。
     # 若确需在别的任务上启用（如开放域对话需要防塌缩），再单独打开。
-    "entropy_rl_enabled": True,
+    "entropy_rl_enabled": False,
     "entropy_rl_coef": 0.05,       # 熵下限项的权重（仅在 enabled 时生效）
     "entropy_rl_floor": 0.5,       # 熵下限（自然对数）；低于该值才施加惩罚
 
@@ -88,6 +88,7 @@ CONFIG: Dict[str, Any] = {
     "train_mem_guard_ratio": 0.90, # 运行期显存守卫：已用显存占比超过该值即主动收缩窗口，避免溢出到共享内存
     "train_overlap_ratio": 0.125,  # 相邻训练块的重叠比例（保留跨块上下文）
     "train_carry_kv": True,        # 块间携带前一块 KV（前向传递、梯度截断），让后块看见前文
+    "use_gradient_checkpointing": True, # 用重计算换显存（仅在 kv_share_across_loops=False 时生效），使训练窗口可覆盖整条长样本
     "base_learning_rate": 3e-4,    # 小模型 + batch=1 场景的最优区间；实测 3e-4 收敛过慢、2e-3 明显过冲
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
@@ -146,16 +147,23 @@ CONFIG: Dict[str, Any] = {
     # 纯 n-gram 只能识别精确周期（你你你你），对两类真实退化无效：
     #   1) 带变异的高频词复读：the a of and the a of the of ...
     #   2) 训练语料碎片混拼：***:\n ( iros lea t lrr(( periauf ...
-    # 这两类在 256 窗口内的 TTR（去重数/总数）会塌到 0.03~0.08，正常中文
-    # 技术文本约 0.25~0.50。因此改用 TTR + 「多久没出现新 token」双信号判定。
+    # 这两类在 256 窗口内的 TTR（去重数/总数）会塌到 0.03~0.08。
+    # 但字符级词表下「合法长文本」的 TTR 同样很低：实测 answer 段中位 0.125、
+    # 最低 0.098，think 段最低 0.109。因此 TTR 阈值不能上调（0.18~0.22 会把
+    # 代码段整段误杀），主信号改为 zlib 压缩率：退化文本实测 0.05~0.17，
+    # 正常中文技术文本 think 最低 0.49 / answer 最低 0.40，区分度更大。
+    # 另注：字符级长文本里「无新 token」会持续数百步（实测 answer 最长 547），
+    # 原 80 步无条件判定会把正常长回答整段误杀，现仅在 TTR 极低时兜底。
     "gen_loop_guard_enabled": True,
     "gen_loop_window": 256,        # 统计窗口（token 数）
     "gen_loop_min_steps": 128,     # 前 N 步不做判定，避免开头误伤
-    "gen_loop_ttr_thresh": 0.10,   # TTR 低于该值即判定为封闭盆地
-    "gen_loop_no_new_thresh": 80,  # 连续多少步没出现新 token 即判定卡住
-    # 检测到卡住后先「加热逃逸」：关掉置信度门控 + 升温，给一次跳出盆地的机会。
+    "gen_loop_ttr_thresh": 0.085,  # TTR 低于该值即判定为封闭盆地（实测合法区间下限 0.098）
+    "gen_loop_zlib_thresh": 0.30,  # zlib 压缩率低于该值即判定为封闭盆地（主信号）
+    "gen_loop_no_new_thresh": 80,  # 连续多少步没出现新 token 即判定卡住（仅 TTR<0.06 时生效）
+    # 检测到卡住后先「加热逃逸」：关掉置信度门控，给一次跳出盆地的机会。
     # 门控在退化解上恰恰是「防逃逸」的（把高置信 argmax 锁死），必须临时关掉。
-    "gen_loop_escape_temp": 1.4,
+    # 升温保持 1.0：对欠拟合模型升温只会更随机，逃逸机制在这里是负收益。
+    "gen_loop_escape_temp": 1.0,
     "gen_loop_escape_top_p": 0.98,
     "gen_loop_force_after": 40,    # 逃逸失败累计多少步后强制收尾
 

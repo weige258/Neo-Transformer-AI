@@ -43,9 +43,14 @@ class RotaryEmbedding(nn.Module):
         self._sin: torch.Tensor | None = None
 
     def _ensure_cache(self, seq_len: int, device: torch.device) -> None:
+        # 几何扩容：旧实现 need=max(seq_len, max_seq_len) 只保证「够用」，
+        # 一旦生成长度超过初始缓存，每生成 1 个 token 都会重算整张 cos/sin 表
+        # 并重新分配，长生成下退化成 O(n²)。改为按倍数扩容，重建次数降到 O(log n)。
         need = max(seq_len, self.max_seq_len)
-        if self._cos is not None and self._cos.size(0) >= need and self._cos.device == device:
-            return
+        if self._cos is not None and self._cos.device == device:
+            if self._cos.size(0) >= need:
+                return
+            need = max(need, self._cos.size(0) * 2)
         t = torch.arange(need, device=device, dtype=torch.float32)
         freqs = torch.outer(t, self.inv_freq.to(device))
         emb = torch.cat((freqs, freqs), dim=-1)

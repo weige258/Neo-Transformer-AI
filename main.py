@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import unicodedata
+import zlib
 from collections import deque
 from typing import List, Optional, Tuple
 
@@ -168,15 +169,29 @@ PROMPT_COMPRESS_MIN_LEN = int(CONFIG.get("prompt_compress_min_len", 512))
 _SPACE_RUN = re.compile(r"[ \t\u3000\xa0]{2,}")
 _NEWLINE_RUN = re.compile(r"\n{3,}")
 
+# 代码版式特征：缩进即语义。Python 里 4 空格缩进被折成 1 空格后语义就变了，
+# 把压坏的代码当记忆目标会让模型学到错误的缩进层级。
+_CODE_LAYOUT = re.compile(r"^\s*(def |class |import |from |return |if |for |while |try:|except |elif |else:|with |async def |@)", re.M)
+_CODE_INDENT = re.compile(r"^    ", re.M)
+
+
+def _has_code_layout(text: str) -> bool:
+    """判断文本是否包含代码版式（缩进或关键字行），命中则不做空白折叠"""
+    return bool(_CODE_LAYOUT.search(text)) or bool(_CODE_INDENT.search(text))
+
 
 def _compress_long_text(text: Optional[str]) -> Optional[str]:
     """自动检测长文本并做无损语义的冗余消减（仅折叠空白与重复行）
 
     字符级 tokenizer 下，爬取数据里连续空白与重复行会占据大量 token，
     这里只做不影响语义的压缩；短文本直接原样返回。
+    含代码版式的文本只折叠多余换行，不折叠空白、不删重复行——
+    缩进是 Python 的语义载体，折叠后会改变程序含义。
     """
     if not PROMPT_COMPRESS_ENABLED or not text or len(text) <= PROMPT_COMPRESS_MIN_LEN:
         return text
+    if _has_code_layout(text):
+        return _NEWLINE_RUN.sub("\n\n", text)
     text = _SPACE_RUN.sub(" ", text)
     text = _NEWLINE_RUN.sub("\n\n", text)
     lines: List[str] = []
@@ -225,21 +240,36 @@ class _LoopGuard:
 
     n-gram 只能识别精确周期（你你你你），识别不了两类真实退化：
       1) 带变异的高频词复读：the a of and the a of the of ...
-      2) 训练语料碎片混拼：***:\\n ( iros lea t lrr(( periauf ...
+      2) 训练语料碎片混拼：***:\n ( iros lea t lrr(( periauf ...
     这两类在 256 窗口内的类型-符号比（TTR = 去重数 / 总数）会塌到 0.03~0.08，
-    而正常中文技术文本约 0.25~0.50，因此用 TTR 与「多久没出现新 token」两个
-    信号共同判定，比 n-gram 稳得多。
+    因此用 TTR 判定。
+
+    但「多久没出现新 token」这个信号对本任务是失效的：字符级词表只有几千个
+    字符，一段两千字的技术正文里必然有几百 token 完全不重复，一旦走到词表
+    用尽区段就会持续很久没有新 token（实测合法 answer 最长 547 步无新 token、
+    think 255 步），按 80 步判定会把正常长回答整段误杀。改用 zlib 压缩率：
+    退化文本是可压缩的自相似序列（实测 0.05~0.17），正常中文技术文本因为
+    上下文多样而压缩率很高（实测 think 最低 0.49、answer 最低 0.40），
+    两者区分度远大于 TTR，且不受词表大小与中英混排影响。
     """
 
-    __slots__ = ("buf", "step", "last_new", "ttr_thresh", "no_new_thresh", "min_steps")
+    __slots__ = ("buf", "step", "last_new", "ttr_thresh", "no_new_thresh", "min_steps", "zlib_thresh")
 
-    def __init__(self, window: int, ttr_thresh: float, no_new_thresh: int, min_steps: int) -> None:
+    def __init__(
+        self,
+        window: int,
+        ttr_thresh: float,
+        no_new_thresh: int,
+        min_steps: int,
+        zlib_thresh: float = 0.0,
+    ) -> None:
         self.buf = deque(maxlen=max(2, int(window)))
         self.step = 0
         self.last_new = 0
         self.ttr_thresh = float(ttr_thresh)
         self.no_new_thresh = int(no_new_thresh)
         self.min_steps = int(min_steps)
+        self.zlib_thresh = float(zlib_thresh)
 
     def push(self, tok_id: int) -> bool:
         self.step += 1
@@ -248,12 +278,29 @@ class _LoopGuard:
         self.buf.append(tok_id)
         return self.is_stuck()
 
+    def _zlib_ratio(self) -> float:
+        """最近窗口的 UTF-8 字节压缩率；越接近 0 越自相似"""
+        text = TextTokenizer.decode(list(self.buf))
+        raw = text.encode("utf-8", "ignore")
+        if len(raw) < 64:
+            return 1.0
+        return len(zlib.compress(raw, 6)) / len(raw)
+
     def is_stuck(self) -> bool:
         if self.step < self.min_steps or len(self.buf) < 2:
             return False
-        if len(set(self.buf)) / len(self.buf) < self.ttr_thresh:
+        ttr = len(set(self.buf)) / len(self.buf)
+        # zlib 是主信号：它同时覆盖「带变异复读」和「碎片混拼」，
+        # 且对词表大小、中英混排都稳健。TTR 作为辅助信号保留。
+        if self.zlib_thresh > 0.0 and len(self.buf) >= 64:
+            if self._zlib_ratio() < self.zlib_thresh:
+                return True
+        if ttr < self.ttr_thresh:
             return True
-        return (self.step - self.last_new) > self.no_new_thresh
+        # 「无新 token」只在窗口去重数已明显偏低时才作为补充信号：
+        # 字符级长文本即使完全正常也会长时间不出现新字符（实测合法 answer
+        # 最长 547 步无新 token），无条件按步数判定会整段误杀。
+        return ttr < 0.06 and (self.step - self.last_new) > self.no_new_thresh
 
     def reset(self) -> None:
         self.buf.clear()
@@ -806,9 +853,17 @@ def _train_step(
     record_loss(loss_value)
 
     log_interval = int(CONFIG.get("log_interval", 10))
-    if log_interval > 0 and training_rounds % log_interval == 0:
+    # 长块（监督 token >= 512）每次都打印：它的 tf_acc 才是记忆型 SFT 的唯一判据，
+    # 按 log_interval 抽样会错过收敛拐点；短样本仍按 log_interval 抽样避免刷屏。
+    if log_interval > 0 and (training_rounds % log_interval == 0 or supervised_tokens >= 512):
+        # 用累计口径（含前面各块）而不是单块口径：长样本被切成多块时，
+        # 只有最后一块的累计值才等于整条样本的真实 teacher-forcing 准确率。
+        total_wrong = prior_wrong + wrong_tokens
+        total_seen = max(1, prior_supervised + supervised_tokens)
+        acc = 1.0 - (total_wrong / total_seen)
         print(
             f"[train] step={training_rounds} loss={loss_value:.4f} "
+            f"tf_acc={acc:.2%} bad={total_wrong}/{total_seen} "
             f"ent_penalty={entropy_value:.3f} seq={train_tensor.numel()}",
             flush=True,
         )
@@ -880,37 +935,10 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
     覆盖全部 token（不丢弃任何内容），实现训练期的长文本自动压缩。
     """
 
-    def _clean(text):
-        if text is None:
-            return None
-        text = str(text).strip()
-        if text.lower() in ("nan", "inf", "-inf", "none", "null"):
-            return None
-        return text
+    ask, think, answer, history_context = map(_clean_field, (ask, think, answer, history_context))
 
-    ask, think, answer, history_context = map(_clean, (ask, think, answer, history_context))
-
-    if ask is None and answer is None:
-        return None
-
-    if ask is None:
-        # 纯文本训练：START + 正文 + END（END 只在末尾出现一次）
-        text_tensor = TextTokenizer.encode(_compress_long_text(answer))
-        if text_tensor.numel() < 2:
-            return None
-        train_tensor, mask = _build_train_sequence([
-            (TextTokenizer.START_GENERATION_TOKEN, True),
-            (text_tensor, True),
-            (TextTokenizer.END_GENERATION_TOKEN, True),
-        ])
-    else:
-        if not answer:
-            return None
-        if TextTokenizer.encode(ask).numel() == 0:
-            return None
-        train_tensor, mask = _build_train_sequence(_qa_segments(ask, think, answer, history_context))
-
-    if train_tensor.numel() < 2:
+    train_tensor, mask = _build_sample(ask, think, answer, history_context)
+    if train_tensor is None:
         return None
 
     # 自动压缩：超窗口的长序列切成连续重叠块，逐块训练覆盖全文
@@ -1011,6 +1039,120 @@ def train(ask: str = None, think: str = None, answer: str = None, history_contex
     if not losses:
         return None
     return sum(losses) / len(losses)
+
+
+def _clean_field(text: Optional[str]) -> Optional[str]:
+    """样本字段清洗：去空白、把 nan/inf/none 这类字面量视为空"""
+    if text is None:
+        return None
+    text = str(text).strip()
+    if text.lower() in ("nan", "inf", "-inf", "none", "null"):
+        return None
+    return text
+
+
+def _build_sample(
+    ask: str = None, think: str = None, answer: str = None, history_context: str = None
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """把一条样本（纯文本或 QA）编码成 (tokens, loss_mask)；无效样本返回 (None, None)
+
+    训练与 teacher-forcing 评估共用同一份构造逻辑，保证「评估看到的前缀」
+    与「训练时的前缀」逐 token 一致——否则评估准确率与真实学习状态对不上。
+    """
+    ask, think, answer, history_context = map(
+        _clean_field, (ask, think, answer, history_context)
+    )
+    if ask is None and answer is None:
+        return None, None
+    if ask is None:
+        text_tensor = TextTokenizer.encode(_compress_long_text(answer))
+        if text_tensor.numel() < 2:
+            return None, None
+        train_tensor, mask = _build_train_sequence([
+            (TextTokenizer.START_GENERATION_TOKEN, True),
+            (text_tensor, True),
+            (TextTokenizer.END_GENERATION_TOKEN, True),
+        ])
+    else:
+        if not answer:
+            return None, None
+        if TextTokenizer.encode(ask).numel() == 0:
+            return None, None
+        train_tensor, mask = _build_train_sequence(
+            _qa_segments(ask, think, answer, history_context)
+        )
+    if train_tensor.numel() < 2:
+        return None, None
+    return train_tensor, mask
+
+
+@torch.no_grad()
+def evaluate_tf(
+    ask: str = None, think: str = None, answer: str = None, history_context: str = None
+) -> Tuple[float, int, int]:
+    """纯 teacher-forcing 评估，返回 (准确率, 误判数, 监督数)
+
+    记忆型 SFT 的唯一可靠判据：自由生成会被采样、门控、守卫多重放大，
+    无法反映「模型到底学没学会」；teacher-forcing 逐位置 argmax 对比真实
+    目标，直接给出「每个位置是否正确」，与解码策略完全解耦。
+
+    前缀按生成时的实际切分方式构造（QA 段与 _build_sample 完全一致），
+    并以与训练相同的分块窗口携带 KV 前向，保证评估条件与训练条件一致。
+    """
+    train_tensor, mask = _build_sample(ask, think, answer, history_context)
+    if train_tensor is None:
+        return 0.0, 0, 0
+
+    window = _auto_train_window()
+    carry_kv = bool(CONFIG.get("train_carry_kv", True))
+    overlap_ratio = float(CONFIG.get("train_overlap_ratio", 0.125))
+    overlap = 0 if carry_kv else max(1, int(window * overlap_ratio))
+    chunks = _chunk_sequence(train_tensor, mask, window, overlap)
+    last_index = len(chunks) - 1
+
+    model.eval()
+    wrong_total = 0
+    supervised_total = 0
+    carried = None
+    for index, (chunk_tokens, chunk_mask, chunk_start) in enumerate(chunks):
+        use_cache = carry_kv and index < last_index
+        end = chunk_start + int(chunk_tokens.numel())
+        tail_token = None
+        if (
+            index < last_index
+            and end == chunks[index + 1][2]
+            and end < train_tensor.numel()
+            and bool(mask[end])
+        ):
+            tail_token = int(train_tensor[end])
+        with torch.autocast(device_type=autocast_device, dtype=amp_dtype, enabled=use_amp):
+            out = model(
+                chunk_tokens.to(device), past_key_values=carried,
+                use_cache=use_cache, pos_offset=chunk_start,
+            )
+            logits, cache = out if use_cache else (out, None)
+            target_mask = chunk_mask[1:].to(device)
+            has_main = bool(target_mask.any())
+            pred = tgt = None
+            if has_main:
+                pred, tgt = _masked_loss_slices(logits, chunk_tokens.to(device), target_mask)
+            tail_pred = tail_tgt = None
+            if tail_token is not None:
+                tail_pred = logits[-1:]
+                tail_tgt = torch.tensor([tail_token], device=device, dtype=torch.long)
+            if pred is None and tail_pred is None:
+                carried = _detach_cache(cache) if use_cache else None
+                continue
+            _, _, _, chunk_wrong, chunk_seen = _chunked_ce(
+                pred, tgt, tail_pred=tail_pred, tail_target=tail_tgt
+            )
+        wrong_total += chunk_wrong
+        supervised_total += chunk_seen
+        carried = _detach_cache(cache) if use_cache else None
+
+    if supervised_total <= 0:
+        return 0.0, 0, 0
+    return 1.0 - wrong_total / supervised_total, wrong_total, supervised_total
 
 
 _UNPRINTABLE_IDS: Optional[List[int]] = None
@@ -1289,6 +1431,7 @@ def generation(
             ttr_thresh=float(CONFIG.get("gen_loop_ttr_thresh", 0.10)),
             no_new_thresh=int(CONFIG.get("gen_loop_no_new_thresh", 80)),
             min_steps=int(CONFIG.get("gen_loop_min_steps", 128)),
+            zlib_thresh=float(CONFIG.get("gen_loop_zlib_thresh", 0.0)),
         )
     stuck_streak = 0
     force_after = max(1, int(CONFIG.get("gen_loop_force_after", 40)))
