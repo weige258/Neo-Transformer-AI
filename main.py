@@ -484,6 +484,7 @@ def _qa_segments(ask: str, think: Optional[str], answer: str, history_context: O
 _TRAIN_WINDOW_CACHE: Optional[int] = None
 _TRAIN_WINDOW_AVAIL_BASE: Optional[int] = None
 _TRAIN_WINDOW_SHRUNK: bool = False
+_TRAIN_WINDOW_RECOVER_STREAK: int = 0
 
 
 def _auto_train_window() -> int:
@@ -500,7 +501,7 @@ def _auto_train_window() -> int:
     例外：若可用显存显著增长（>25%），允许上调一次窗口，避免首次推导时
     显存恰好被其他分配占用而永久低估。
     """
-    global _TRAIN_WINDOW_CACHE, _TRAIN_WINDOW_AVAIL_BASE, _TRAIN_WINDOW_SHRUNK
+    global _TRAIN_WINDOW_CACHE, _TRAIN_WINDOW_AVAIL_BASE, _TRAIN_WINDOW_SHRUNK, _TRAIN_WINDOW_RECOVER_STREAK
     fixed = int(CONFIG.get("train_window", 0))
     if fixed > 0:
         return fixed
@@ -520,15 +521,28 @@ def _auto_train_window() -> int:
     if cap > 0:
         available = min(available, max(cap - torch.cuda.memory_allocated(), 0))
     if _TRAIN_WINDOW_CACHE is not None:
-        # 一旦因真实 OOM 收缩过，窗口只降不升：否则后续显存暂时回升会把窗口
-        # 又调大、再次撑爆，形成「OOM→收缩→放大→再 OOM」的抖动。
-        if _TRAIN_WINDOW_SHRUNK:
-            return _TRAIN_WINDOW_CACHE
         base = _TRAIN_WINDOW_AVAIL_BASE or 0
-        # 可用显存没有显著增长时沿用缓存，避免窗口在训练中途塌缩；
-        # 只有增长超过 25% 才重新推导，且只允许上调不允许下调。
-        if base <= 0 or available < base * 1.25:
-            return _TRAIN_WINDOW_CACHE
+        if _TRAIN_WINDOW_SHRUNK:
+            # OOM 收缩后窗口允许恢复，但要求「连续多个样本」都观察到可用显存
+            # 已回到初始水平（≥ 初始基准 90%），才解除收缩锁死并重新推导。
+            # 单次回升（empty_cache 后的一次性反弹）不满足连续性，不会触发，
+            # 从而避免「OOM→收缩→放大→再 OOM」的抖动；只有显存真实、持续地
+            # 回来（如关闭抢占显存的外部进程）才会重新放大窗口。
+            if base > 0 and available >= base * 0.9:
+                _TRAIN_WINDOW_RECOVER_STREAK += 1
+            else:
+                _TRAIN_WINDOW_RECOVER_STREAK = 0
+                return _TRAIN_WINDOW_CACHE
+            if _TRAIN_WINDOW_RECOVER_STREAK < 3:
+                return _TRAIN_WINDOW_CACHE
+            _TRAIN_WINDOW_SHRUNK = False
+            _TRAIN_WINDOW_RECOVER_STREAK = 0
+            # 满足恢复条件，继续走下方重新推导（只上调不下调）
+        else:
+            # 未收缩过：可用显存没有显著增长时沿用缓存，避免窗口在训练中途塌缩；
+            # 只有增长超过 25% 才重新推导，且只允许上调不允许下调。
+            if base <= 0 or available < base * 1.25:
+                return _TRAIN_WINDOW_CACHE
     heads = int(CONFIG["num_heads"])
     emb = int(CONFIG["emb_size"])
     ratio = float(CONFIG.get("train_mem_ratio", 0.75))
@@ -882,9 +896,10 @@ def _train_step(
 
 def _shrink_train_window(value: int) -> None:
     """把窗口缓存下调到指定值，供真实 OOM / 显存守卫收缩使用"""
-    global _TRAIN_WINDOW_CACHE, _TRAIN_WINDOW_SHRUNK
+    global _TRAIN_WINDOW_CACHE, _TRAIN_WINDOW_SHRUNK, _TRAIN_WINDOW_RECOVER_STREAK
     _TRAIN_WINDOW_CACHE = max(256, int(value))
     _TRAIN_WINDOW_SHRUNK = True
+    _TRAIN_WINDOW_RECOVER_STREAK = 0
 
 
 def force_shrink_train_window() -> int:
