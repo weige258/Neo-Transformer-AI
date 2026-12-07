@@ -253,7 +253,7 @@ class _LoopGuard:
     两者区分度远大于 TTR，且不受词表大小与中英混排影响。
     """
 
-    __slots__ = ("buf", "step", "last_new", "ttr_thresh", "no_new_thresh", "min_steps", "zlib_thresh")
+    __slots__ = ("buf", "step", "last_new", "ttr_thresh", "no_new_thresh", "min_steps", "zlib_thresh", "gram_thresh")
 
     def __init__(
         self,
@@ -262,6 +262,7 @@ class _LoopGuard:
         no_new_thresh: int,
         min_steps: int,
         zlib_thresh: float = 0.0,
+        gram_thresh: float = 0.0,
     ) -> None:
         self.buf = deque(maxlen=max(2, int(window)))
         self.step = 0
@@ -270,6 +271,7 @@ class _LoopGuard:
         self.no_new_thresh = int(no_new_thresh)
         self.min_steps = int(min_steps)
         self.zlib_thresh = float(zlib_thresh)
+        self.gram_thresh = float(gram_thresh)
 
     def push(self, tok_id: int) -> bool:
         self.step += 1
@@ -286,6 +288,20 @@ class _LoopGuard:
             return 1.0
         return len(zlib.compress(raw, 6)) / len(raw)
 
+    def _gram_repeat_ratio(self, n: int = 4) -> float:
+        """最近窗口的 n-gram 重复率；越接近 1 越在重复固定片段。
+
+        TTR 和 zlib 对「通顺中文词沙拉」都不敏感（字符集小、技术词重复但
+        字符多样），但 n-gram 重复率非常敏感：正常中文 4-gram 几乎全唯一
+        （重复率 0.02~0.05），词沙拉会大量重复「时间桶；回源」「self._d」
+        这类片段（0.3~0.6）。
+        """
+        ids = list(self.buf)
+        if len(ids) < n * 2:
+            return 0.0
+        grams = [tuple(ids[i:i + n]) for i in range(len(ids) - n + 1)]
+        return 1.0 - len(set(grams)) / len(grams)
+
     def is_stuck(self) -> bool:
         if self.step < self.min_steps or len(self.buf) < 2:
             return False
@@ -294,6 +310,11 @@ class _LoopGuard:
         # 且对词表大小、中英混排都稳健。TTR 作为辅助信号保留。
         if self.zlib_thresh > 0.0 and len(self.buf) >= 64:
             if self._zlib_ratio() < self.zlib_thresh:
+                return True
+        # 4-gram 重复率：专抓「通顺中文词沙拉」——TTR/zlib 都在阈值之上的
+        # 中间空隙，只有 n-gram 重复率能把它和正常中文区分开。
+        if self.gram_thresh > 0.0 and len(self.buf) >= 64:
+            if self._gram_repeat_ratio() > self.gram_thresh:
                 return True
         if ttr < self.ttr_thresh:
             return True
@@ -306,18 +327,6 @@ class _LoopGuard:
         self.buf.clear()
         self.step = 0
         self.last_new = 0
-
-
-def _length_soft_bias(steps: int, soft_cap: int, hard_cap: int, max_bias: float) -> float:
-    """长度软收束偏置：超过 soft_cap 后线性爬升，到 hard_cap 时达到 max_bias
-
-    只做「随长度递增」的偏置，绝不做固定偏置——固定偏置会让正文前段与
-    思考态直接早停；软偏置在 soft_cap 之前恒为 0，正文前段完全不受影响。
-    """
-    if max_bias <= 0.0 or steps <= soft_cap:
-        return 0.0
-    span = max(1, hard_cap - soft_cap)
-    return max_bias * min(1.0, (steps - soft_cap) / span)
 
 
 # ── 模型与优化器 ──
@@ -1300,6 +1309,7 @@ def generation(
     history_context: str = None,
     max_generate_tokens: int | None = None,
     thinking_available: bool = True,
+    think_mode: str | None = "extreme",
 ) -> str:
     """自回归生成：prompt = [历史] 问题 START THINK_START，模型续写思考+回答+END
 
@@ -1410,12 +1420,27 @@ def generation(
     else:
         think_budget = max(1, int(max_new * think_budget_ratio))
 
-    # 思考态最小长度：默认 0，是否思考、思考多长完全由模型按 THINK_END 的
-    # 概率决定。旧值 8 会强行阻止「你好」这类 think 只有 7 字符的样本收束，
-    # 模型只能继续往下写，于是串到别的样本内容上（串台）。
-    think_min = max(0, int(CONFIG.get("gen_think_min_tokens", 0)))
-    if not thinking_available:
-        think_min = 0
+    # ── 思考强度档位（快速/深度/极致）──
+    # 仅在显式传入 think_mode 时生效；不传则保持默认确定性复现路径
+    # （全局 sample_conf_gate / temperature，无最小思考、无软收尾）。
+    mode_cfg = None
+    if think_mode:
+        mode_cfg = CONFIG.get("think_modes", {}).get(think_mode)
+    mode_gate = -1.0   # <0 表示不覆盖全局 sample_conf_gate
+    mode_escape = True
+    mode_min = 0
+    if mode_cfg is not None:
+        temperature = float(mode_cfg.get("temp", temperature))
+        mode_gate = float(mode_cfg.get("gate", -1.0))
+        mode_escape = bool(mode_cfg.get("escape", True))
+        mode_min = max(0, int(mode_cfg.get("min", 0)))
+        if mode_cfg.get("budget") is not None:
+            think_budget = max(1, int(mode_cfg["budget"]))
+    # 软收尾提示词：思考预算消耗到 wrap_at 比例时注入，引导自然过渡而非硬切。
+    # 预算为 None（未限制长度且未指定档位）时不注入。
+    wrap_ids = TextTokenizer.encode(str(CONFIG.get("think_wrap_text", ""))).tolist()
+    wrap_at = float(CONFIG.get("think_wrap_at", 0.85))
+    wrap_injected = False
 
     print(f"\n---Generated reply:{RESET}", flush=True)
     thinking_started = bool(thinking_available)
@@ -1432,60 +1457,71 @@ def generation(
             no_new_thresh=int(CONFIG.get("gen_loop_no_new_thresh", 80)),
             min_steps=int(CONFIG.get("gen_loop_min_steps", 128)),
             zlib_thresh=float(CONFIG.get("gen_loop_zlib_thresh", 0.0)),
+            gram_thresh=float(CONFIG.get("gen_loop_gram_thresh", 0.0)),
         )
-    stuck_streak = 0
     force_after = max(1, int(CONFIG.get("gen_loop_force_after", 40)))
+    # 退化累计改用滑动窗口：记录最近 force_after 步里有多少步被判为退化。
+    # 旧实现是「连续 streak，一个 good token 就清零」，在阈值边界会因
+    # True/False 交替抖动而永远攒不够 force_after，强制收尾变成死代码。
+    stuck_hist = deque(maxlen=force_after)
     escape_temp = float(CONFIG.get("gen_loop_escape_temp", 1.4))
     escape_top_p = float(CONFIG.get("gen_loop_escape_top_p", 0.98))
-    forced_token: Optional[int] = None
-
-    len_bias_enabled = bool(CONFIG.get("gen_len_bias_enabled", True))
-    len_bias_max = float(CONFIG.get("gen_len_bias_max", 6.0))
-    think_soft_cap = int(CONFIG.get("gen_think_soft_cap", 512))
-    think_hard_cap = int(CONFIG.get("gen_think_hard_cap", 1024))
-    answer_soft_cap = int(CONFIG.get("gen_answer_soft_cap", 1024))
-    answer_hard_cap = int(CONFIG.get("gen_answer_hard_cap", 2048))
-    answer_min = max(0, int(CONFIG.get("gen_answer_min_tokens", 4)))
+    pending: List[int] = []
+    hard_cap = int(CONFIG.get("gen_hard_cap", 0))
 
     while max_new is None or step < max_new:
         # 协作式中断：生成长文本时也能在 token 边界响应 Ctrl+C
         if abort_requested():
+            break
+        # 硬上限：防御性兜底，防止守卫漏判时跑满整个 max_generate_tokens
+        if hard_cap > 0 and step >= hard_cap:
+            print(f"{RESET}\n[guard] 达到硬上限 {hard_cap}，强制结束", flush=True)
             break
         step += 1
 
         # 逃逸态：上一轮判定卡住后，本轮关掉置信度门控并升温，给一次跳出
         # 盆地的机会。门控在退化解上是「防逃逸」的——它把已塌缩的高置信
         # argmax 锁死，不关掉的话升温也只会重复同一个 token。
-        escaping = stuck_streak > 0
+        escaping = sum(stuck_hist) > 0 and mode_escape
         eff_temp = escape_temp if escaping else temperature
         eff_top_p = escape_top_p if escaping else top_p
-        eff_gate = 0.0 if escaping else None
-
-        if forced_token is not None:
-            # 逃逸失败后的强制收尾：直接给定收束 token，不再采样
-            next_id = forced_token
-            forced_token = None
+        if escaping:
+            eff_gate = 0.0
+        elif mode_gate >= 0.0:
+            eff_gate = mode_gate
         else:
+            eff_gate = None
+
+        # 软收尾注入：思考预算消耗到 wrap_at 比例时，把收尾提示词整段入队，
+        # 引导模型自然过渡到结论（Qwen3/s1 的 budget forcing），而非硬切。
+        if (
+            not pending
+            and thinking_started
+            and not wrap_injected
+            and think_budget is not None
+            and wrap_ids
+            and think_steps >= int(think_budget * wrap_at)
+        ):
+            pending.extend(wrap_ids)
+            wrap_injected = True
+
+        if pending:
+            # 软收尾 / 强制收束提示词出队：直接给定 token，不再采样
+            next_id = pending.pop(0)
+            injected = True
+        else:
+            injected = False
             next_logits = next_logits.clone()
             next_logits[banned_ids] = float("-inf")
 
             if thinking_started:
                 next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
-                # 长度软偏置：思考越长，THINK_END 的 logit 越自然抬升
-                if len_bias_enabled and think_budget is None:
-                    bias = _length_soft_bias(
-                        think_steps, think_soft_cap, think_hard_cap, len_bias_max
-                    )
-                    if bias > 0.0:
-                        next_logits[TextTokenizer.THINK_END_TOKEN] = (
-                            next_logits[TextTokenizer.THINK_END_TOKEN] + bias
-                        )
+                # 最小思考步数：低于 min 时屏蔽 THINK_END，强制至少想这么多
+                if think_steps < mode_min:
+                    next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
                 if think_budget is not None and think_steps >= think_budget:
                     next_id = TextTokenizer.THINK_END_TOKEN
                 else:
-                    # 思考态未达到最小长度前禁止收束：否则模型可以零思考直接切回答
-                    if think_min > 0 and think_steps < think_min:
-                        next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
                     next_id = _sample_next_token(
                         next_logits, generated_ids, eff_temp, top_k, eff_top_p,
                         repetition_penalty, special_ids, conf_gate=eff_gate,
@@ -1495,19 +1531,6 @@ def generation(
             else:
                 next_logits[TextTokenizer.THINK_START_TOKEN] = float("-inf")
                 next_logits[TextTokenizer.THINK_END_TOKEN] = float("-inf")
-                # 长度软偏置：回答越长，END 的 logit 越自然抬升。
-                # 这里是「随长度递增」的软偏置而非固定偏置，soft_cap 之前
-                # 恒为 0，因此正文前段不会被推向早停。
-                if len_bias_enabled:
-                    bias = _length_soft_bias(
-                        answer_steps, answer_soft_cap, answer_hard_cap, len_bias_max
-                    )
-                    if bias > 0.0:
-                        next_logits[TextTokenizer.END_GENERATION_TOKEN] = (
-                            next_logits[TextTokenizer.END_GENERATION_TOKEN] + bias
-                        )
-                if answer_min > 0 and answer_steps < answer_min:
-                    next_logits[TextTokenizer.END_GENERATION_TOKEN] = float("-inf")
                 next_id = _sample_next_token(
                     next_logits, generated_ids, eff_temp, top_k, eff_top_p,
                     repetition_penalty, special_ids, conf_gate=eff_gate,
@@ -1544,29 +1567,47 @@ def generation(
         # force_after 步仍无法逃逸才强制收尾，这样既不会无限生成，也不会
         # 因为一次抖动就误砍正常长回答。
         stuck_now = False
-        if next_id not in _NON_CONTENT_IDS:
+        # 注入的软收尾提示词不参与退化统计：它们非模型自产，会污染 TTR/zlib
+        if not injected and next_id not in _NON_CONTENT_IDS:
             if loop_guard is not None:
                 stuck_now = loop_guard.push(next_id)
             if not stuck_now and _is_degenerate_repeat(generated_ids):
                 stuck_now = True
 
-        if stuck_now:
-            stuck_streak += 1
-            if stuck_streak > force_after:
-                if thinking_started:
-                    # 思考态无法逃逸：强制收束到 THINK_END，转入回答态
-                    forced_token = TextTokenizer.THINK_END_TOKEN
-                else:
-                    print(
-                        f"{RESET}\n[loop-guard] 封闭盆地持续 {stuck_streak} 步无法逃逸，强制收尾",
-                        flush=True,
-                    )
-                    break
-                stuck_streak = 0
+        # fast 档（escape=False）语义是「退化即收尾」：不做逃逸升温。一旦
+        # 检测到退化，思考态直接收束到 THINK_END、回答态直接结束。zlib/gram
+        # 都是 64+ token 窗口统计、且有 min_steps 前置保护，不会因单 token 抖动误杀。
+        if stuck_now and not mode_escape:
+            if thinking_started:
+                pending.append(TextTokenizer.THINK_END_TOKEN)
+                stuck_hist.clear()
                 if loop_guard is not None:
                     loop_guard.reset()
-        else:
-            stuck_streak = 0
+                stuck_now = False
+            else:
+                print(
+                    f"{RESET}\n[loop-guard] fast 档检测到退化，立即收尾",
+                    flush=True,
+                )
+                break
+
+        stuck_hist.append(1 if stuck_now else 0)
+        # 逃逸档（escape=True）改用滑动窗口：最近 force_after 步里退化占比达到
+        # 75% 才强制收尾。旧实现是「连续 streak、一个 good token 就清零」，
+        # 阈值边界 True/False 抖动会让 streak 永远攒不够，强制收尾变死代码。
+        if sum(stuck_hist) >= max(1, int(force_after * 0.75)):
+            if thinking_started:
+                # 思考态无法逃逸：强制收束到 THINK_END，转入回答态
+                pending.append(TextTokenizer.THINK_END_TOKEN)
+            else:
+                print(
+                    f"{RESET}\n[loop-guard] 最近 {force_after} 步退化占比过高，强制收尾",
+                    flush=True,
+                )
+                break
+            stuck_hist.clear()
+            if loop_guard is not None:
+                loop_guard.reset()
 
         logits, past_key_values = model(
             torch.tensor([next_id], device=device, dtype=torch.long),

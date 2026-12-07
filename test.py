@@ -238,7 +238,7 @@ for i in range(50):
     # 长文本测试：思维链约 4000 token、回答约 1800 token，超过压缩触发阈值
     train(long_ask, long_think, long_answer, None)
 
-generation("你好", None, max_generate_tokens=256, thinking_available=True)
-generation("1+1等于多少？", None, max_generate_tokens=256, thinking_available=True)
-generation("python是什么？", None, max_generate_tokens=256, thinking_available=True)
-generation(long_ask, None, max_generate_tokens=8000, thinking_available=True)
+generation("你好", None, max_generate_tokens=256, thinking_available=True, think_mode="extreme")
+generation("1+1等于多少？", None, max_generate_tokens=256, thinking_available=True, think_mode="extreme")
+generation("python是什么？", None, max_generate_tokens=256, thinking_available=True, think_mode="deep")
+generation(long_ask, None, max_generate_tokens=8000, thinking_available=True, think_mode="fast")

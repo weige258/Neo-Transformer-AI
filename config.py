@@ -117,11 +117,6 @@ CONFIG: Dict[str, Any] = {
 
     # ── 生成（无硬长度上限：由模型自身 END 决定，超长上下文自动压缩）──
     "gen_think_budget_ratio": 0.75, # 仅在调用方显式限制总长度时生效：思考预算占总长度的比例
-    # 思考态最小长度（下限）。默认 0：不再强行阻止收束。
-    # 根因：旧值 8 会让「你好」这类 think 只有 7 个字符的样本在第 7 步仍被
-    # 禁掉 THINK_END，模型只能继续往下写，于是串到别的样本内容上（串台）。
-    # 是否思考、思考多长，交给模型自己按 THINK_END 的概率决定。
-    "gen_think_min_tokens": 0,
     "temperature": 0.8,
     "top_k": 50,
     "top_p": 0.95,
@@ -133,8 +128,35 @@ CONFIG: Dict[str, Any] = {
     # 采样」的结构性矛盾，不是采样参数没调好。设 0 则关闭门控（纯采样）。
     # 阈值依据实测 margin 分布（各样本已学会位置的最小 margin）：
     #   你好 6.40 / 1+1 4.67 / python 2.28 / AI助手 7.35，全部 argmax 正确。
-    # 取 1.5 可覆盖最弱的已学会位置，同时仍远高于「真正不确定」的平坦分布。
-    "sample_conf_gate": 1.5,
+    # 但长样本 think 结尾紧邻 THINK_END 过渡点，该处分布更平坦、margin 更低，
+    # 1.5 无法覆盖，导致长文本 2000+ 步里 think 结尾偶发采错、卡死在思考态。
+    # 降到 0.5 让这些脆弱位置也走确定性 argmax，稳定复现并正常过渡到回答态；
+    # 记忆型 SFT 本就不需要多样性，0.5 仍高于「真正不确定」的平坦分布。
+    "sample_conf_gate": 0.5,
+    # ── 思考强度档位（快速/深度/极致，类似 GLM/元宝的思考强度控制）──
+    # 仅在 generation(think_mode=...) 显式指定时生效；不传则走默认确定性复现路径。
+    # 记忆型 SFT 收敛后每个位置是近似 one-hot 的确定分布，只有 argmax 能复现；
+    # 因此所有档位的 gate 必须锁死 0.5（同全局 sample_conf_gate）。任何抬高都会
+    # 让「已学会的低 margin 过渡点」改走采样，错一个字就级联崩坏（实测 1.5 正是
+    # 注释里写明的「覆盖不到 think 结尾、导致卡死」的失败值）。
+    #   budget: 思考 token 预算。当前全部 None：推理期截断 think 会制造训练时
+    #           从未见过的前缀（OOD），注入即崩。「短思考」只能靠训练数据里放
+    #           短 think 样本，不能靠推理期预算。等有配对数据再启用。
+    #   min:    最小思考步数（保留字段，暂全 0）
+    #   gate:   置信度门控（必须 0.5，同全局；抬高 = 崩坏）
+    #   temp:   采样温度（档位间唯一的诚实差异，区分度很弱）
+    #   escape: 是否允许检测到退化后升温逃逸（fast 档关闭，退化即收尾）
+    "think_modes": {
+        "fast":    {"budget": None, "min": 0, "gate": 0.5, "temp": 0.6, "escape": False},
+        "deep":    {"budget": None, "min": 0, "gate": 0.5, "temp": 0.7, "escape": True},
+        "extreme": {"budget": None, "min": 0, "gate": 0.5, "temp": 0.8, "escape": True},
+    },
+    # 软收尾注入已关闭（空字符串）。原「达到 budget 比例注入收尾提示词」的
+    # budget forcing 对记忆型 SFT 是 OOD：模型只见过「完整 think → THINK_END」，
+    # 没见过「截断 think + 提示词 + THINK_END」，注入即崩。等训练数据里加入
+    # 配对（短 think 收尾）样本后再开。
+    "think_wrap_text": "",
+    "think_wrap_at": 1.0,
     # 字符级模型必须关闭重复惩罚（默认 1.0 = 无惩罚）。
     # 惩罚作用于「单个字符」，而中文里「的/是/在/了」几乎每隔十几字就出现一次，
     # 永远落在 gen_repetition_window 内被持续压制；模型被迫改用生僻字，
@@ -159,6 +181,11 @@ CONFIG: Dict[str, Any] = {
     "gen_loop_min_steps": 128,     # 前 N 步不做判定，避免开头误伤
     "gen_loop_ttr_thresh": 0.085,  # TTR 低于该值即判定为封闭盆地（实测合法区间下限 0.098）
     "gen_loop_zlib_thresh": 0.30,  # zlib 压缩率低于该值即判定为封闭盆地（主信号）
+    # 4-gram 重复率高于该值即判定为封闭盆地。TTR/zlib 对「通顺中文词沙拉」都
+    # 不敏感（词沙拉的 TTR≈0.2~0.4、zlib≈0.35~0.5，都高于上面的阈值），但
+    # 4-gram 重复率非常敏感：正常中文 4-gram 几乎全唯一（0.02~0.05），词沙拉
+    # 会大量重复「时间桶；回源」「self._d」这类片段（0.3~0.6）。
+    "gen_loop_gram_thresh": 0.20,
     "gen_loop_no_new_thresh": 80,  # 连续多少步没出现新 token 即判定卡住（仅 TTR<0.06 时生效）
     # 检测到卡住后先「加热逃逸」：关掉置信度门控，给一次跳出盆地的机会。
     # 门控在退化解上恰恰是「防逃逸」的（把高置信 argmax 锁死），必须临时关掉。
@@ -166,22 +193,13 @@ CONFIG: Dict[str, Any] = {
     "gen_loop_escape_temp": 1.0,
     "gen_loop_escape_top_p": 0.98,
     "gen_loop_force_after": 40,    # 逃逸失败累计多少步后强制收尾
+    # 生成硬上限：防御性兜底。防止「词沙拉」这类落在现有守卫阈值盲区的新退化
+    # 模式跑满整个 max_generate_tokens 变成「永不停」。0 = 不启用。注意不能设
+    # 得太小（长样本 think+answer 约 5800 token），否则会截断正常长文本；
+    # 它只是最后一道保险，正常靠 4-gram 信号在更早处收尾。
+    "gen_hard_cap": 0,
 
-    # 长度软收束：超过 soft_cap 后 END / THINK_END 的 logit 线性爬升到 max_bias。
-    # 注意：只做「随长度递增」的软偏置，绝不做固定偏置——固定偏置会让正文前段
-    # 与思考态直接早停。soft_cap 之前偏置恒为 0，前段完全不受影响。
-    # 实测正文中间位置 END 的 logit gap 中位数约 5.7（p5 约 1.45），因此
-    # max_bias 取 6.0 只会在接近 hard_cap 时才有足够力量翻转，属于兜底而非抢跑。
-    "gen_len_bias_enabled": True,
-    "gen_think_soft_cap": 512,     # 思考态：超过该长度才开始抬升 THINK_END
-    "gen_think_hard_cap": 1024,    # 思考态：到该长度偏置达到满值
-    "gen_answer_soft_cap": 1024,   # 回答态：超过该长度才开始抬升 END
-    "gen_answer_hard_cap": 2048,   # 回答态：到该长度偏置达到满值
-    "gen_len_bias_max": 6.0,       # 最大 logit 偏置
-    # 回答态最小长度：前 N 个字符内禁止 END，避免一开口就收。
-    # 注意思考态最小长度仍为 0（gen_think_min_tokens）——旧值 8 会强制模型
-    # 在未想完时继续写，实测导致串台，已明确回退，这里不重犯。
-    "gen_answer_min_tokens": 4,
+    # 思考 / 回答的结束时机完全由模型自身决定，不做任何长度软收束干预。
 
     # ── 系统 ──
     "device": "cuda",
